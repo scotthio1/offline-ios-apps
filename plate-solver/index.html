@@ -160,7 +160,7 @@ canvas.hist { width: 100%; height: 64px; display: block; background: var(--panel
 <body>
 <div class="wrap">
   <header>
-    <h1>Plate Solver<small>Offline · solve, point and stack on the phone · version 4 Dec 2026 00:03</small></h1>
+    <h1>Plate Solver<small>Offline · solve, point and stack on the phone · version 4 Dec 2026 00:25</small></h1>
     <button class="chip" id="night" aria-pressed="false" type="button">Red light</button>
   </header>
   <nav class="tabs" aria-label="Mode"><button type="button" id="tabSolve" aria-pressed="true">Solve</button><button type="button" id="tabStack" aria-pressed="false">Stack</button><button type="button" id="tabTools" aria-pressed="false">Tools</button></nav>
@@ -202,7 +202,7 @@ canvas.hist { width: 100%; height: 64px; display: block; background: var(--panel
         <div><h2 id="moveTitle"></h2><p id="moveText"></p><div class="deltas" id="deltas"></div></div>
       </div>
       <div class="view"><canvas id="cv" width="800" height="533" aria-label="Photo with labelled objects"></canvas><span class="tag" id="viewTag"></span></div>
-      <div class="viewbar"><div class="seg" id="labelSeg" role="group" aria-label="Labels"><span>Labels</span><button type="button" data-m="key">Key</button><button type="button" data-m="all">All</button><button type="button" data-m="off">Off</button></div><button class="ghost small" id="zoomOpen" type="button">Zoom</button></div>
+      <div class="viewbar"><div class="seg" id="labelSeg" role="group" aria-label="Labels"><span>Labels</span><button type="button" data-m="key">Key</button><button type="button" data-m="all">All</button><button type="button" data-m="off">Off</button></div><div class="seg" role="group" aria-label="Constellation lines"><button type="button" id="linesBtn" aria-pressed="true">Constellation lines</button></div><button class="ghost small" id="zoomOpen" type="button">Zoom</button></div>
       <dl class="facts" id="facts"></dl>
       <h3 id="objsHead">In this frame</h3>
       <ul class="objs" id="objs"></ul>
@@ -6315,7 +6315,7 @@ function render() {
     ['Up points to', 'PA ' + sol.rot.toFixed(1) + '° (E of N)' + (sol.mirrored ? ', mirrored' : '')],
     ['Measured focal', Math.round(sol.measuredFocal) + ' mm (' + (sol.focalNominal ? 'lens says ' + Math.round(sol.focalNominal) : 'none in the photo') + (state.assumedSensor ? ', assuming an APS-C sensor' : '') + ')'],
     ['Stars matched', sol.nMatch + ' · ' + sol.rmsArcsec.toFixed(1) + '″ rms'],
-    ['Search', sol.tiles + (sol.tiles === 1 ? ' sky area · ' : ' sky areas · ') + (sol.ms / 1000).toFixed(1) + ' s']];
+    ['Search', (sol.tiles ? sol.tiles + (sol.tiles === 1 ? ' sky area · ' : ' sky areas · ') : 'all-sky index · ') + (sol.ms / 1000).toFixed(1) + ' s']];
   const fx = $('facts'); fx.innerHTML = '';
   for (const [k, v] of facts) { const d = document.createElement('div'); const dt = document.createElement('dt'); dt.textContent = k; const dd = document.createElement('dd'); dd.textContent = v; d.append(dt, dd); fx.appendChild(d); }
   // object list
@@ -6360,7 +6360,7 @@ function drawView(cv, dsp, cssW) {
   // constellation lines for wide fields
   if (sol.fieldW > 14) {
     g.strokeStyle = 'rgba(139,150,165,.45)'; g.lineWidth = u;
-    for (const l of OBJ.cline) {
+    for (const l of state.lines === false ? [] : OBJ.cline) {
       if (P.sep(sol.ra, sol.de, l[0], l[1]) > diag * 1.6 && P.sep(sol.ra, sol.de, l[2], l[3]) > diag * 1.6) continue;
       const a = w.sky2pix(l[0], l[1]), b = w.sky2pix(l[2], l[3]);
       if (!a || !b) continue;
@@ -6503,6 +6503,14 @@ function setLabels(m) {
 for (const b of document.querySelectorAll('#labelSeg button')) b.addEventListener('click', () => setLabels(b.dataset.m));
 try { state.labels = localStorage.getItem('ps_labels') || 'key'; } catch (e) { state.labels = 'key'; }
 for (const b of document.querySelectorAll('#labelSeg button')) b.setAttribute('aria-pressed', b.dataset.m === state.labels);
+// constellation lines on/off, independent of the labels; remembered like the label setting
+function setLines(on) {
+  state.lines = on;
+  $('linesBtn').setAttribute('aria-pressed', on);
+  try { localStorage.setItem('ps_lines', on ? '1' : '0'); } catch (e) { /* ignore */ }
+}
+$('linesBtn').addEventListener('click', () => { setLines(!state.lines); render(); if (!$('zoomBox').hidden) openZoom(); });
+try { setLines(localStorage.getItem('ps_lines') !== '0'); } catch (e) { setLines(true); }
 let zoomLevel = 2;
 function openZoom() {
   if (!state.sol) return;
