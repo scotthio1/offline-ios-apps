@@ -51,6 +51,8 @@ button.go:disabled { opacity: .45; cursor: default; }
 button.ghost { font: 14px var(--sans); color: var(--text); background: transparent; border: 1px solid var(--line); border-radius: 9px; padding: 9px 14px; cursor: pointer; }
 .status { font-size: 13px; color: var(--muted); }
 .status.ok { color: var(--ok); } .status.bad { color: var(--bad); }
+.warnbox { border: 1px solid var(--target); color: var(--target); border-radius: 8px; padding: 10px 12px; margin: 0 0 10px; font-size: 14px; }
+.warnbox[hidden] { display: none !important; }
 .view { position: relative; background: #000; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); }
 .view canvas { display: block; width: 100%; height: auto; }
 .tag { position: absolute; left: 8px; top: 8px; font: 11px var(--sans); color: var(--muted); background: rgba(10,12,16,.7); padding: 3px 8px; border-radius: 6px; }
@@ -158,7 +160,7 @@ canvas.hist { width: 100%; height: 64px; display: block; background: var(--panel
 <body>
 <div class="wrap">
   <header>
-    <h1>Plate Solver<small>Offline · solve, point and stack on the phone · version 7 Oct 2026 15:46</small></h1>
+    <h1>Plate Solver<small>Offline · solve, point and stack on the phone · version 4 Dec 2026 00:03</small></h1>
     <button class="chip" id="night" aria-pressed="false" type="button">Red light</button>
   </header>
   <nav class="tabs" aria-label="Mode"><button type="button" id="tabSolve" aria-pressed="true">Solve</button><button type="button" id="tabStack" aria-pressed="false">Stack</button><button type="button" id="tabTools" aria-pressed="false">Tools</button></nav>
@@ -180,7 +182,7 @@ canvas.hist { width: 100%; height: 64px; display: block; background: var(--panel
         <input type="text" id="target" list="targets" placeholder="M31, Vega, NCP, or 5h35m -5°23'" autocomplete="off" autocapitalize="off" spellcheck="false">
       </label>
       <label class="f" for="focal">Focal length, real mm (not 35 mm eq.)
-        <input type="number" id="focal" inputmode="decimal" min="5" max="5000" step="1" placeholder="read from the photo">
+        <input type="number" id="focal" inputmode="decimal" min="5" max="5000" step="1" placeholder="from the photo, optional">
       </label>
     </div>
     <div class="resolved" id="resolved" aria-live="polite"></div>
@@ -193,6 +195,7 @@ canvas.hist { width: 100%; height: 64px; display: block; background: var(--panel
   </section>
 
   <section id="result" hidden>
+    <p class="warnbox" id="solveWarn" role="alert" hidden></p>
     <div style="display:grid;gap:14px">
       <div class="move" id="move" hidden>
         <svg viewBox="-40 -40 80 80" aria-hidden="true"><circle r="37" fill="none" stroke="var(--line)" stroke-width="2"/><g id="arrowRot"><path d="M0 -28 L13 -6 L5 -6 L5 26 L-5 26 L-5 -6 L-13 -6 Z" fill="var(--target)"/></g><circle id="onTarget" r="12" fill="none" stroke="var(--target)" stroke-width="4" style="display:none"/></svg>
@@ -927,8 +930,18 @@ async function decodeFile(buf, name, progress) {
   const eo = findExif(u8);
   if (eo >= 0) { try { T = readTiff(buf, eo); info = exifInfo(T); } catch (e) { /* no EXIF */ } }
   const r = await decodeBitmap(new Blob([u8]));
-  const pitch = pixelPitch(info, T, r.full.w, r.full.h);
-  return {img: r.img, rgb: r.rgb, W: r.W, H: r.H, info, pixelUm: pitch ? pitch * r.full.w / r.W : null, bin: r.full.w / r.W, source: 'image', fullW: r.full.w};
+  // a resized export keeps the camera tags: the 35 mm equivalent still gives the scale, a camera pixel table does not
+  const pitch = info.focal && info.focal35 ? 43267 * (info.focal / info.focal35) / Math.hypot(r.full.w, r.full.h) : pixelPitch(info, T, r.full.w, r.full.h);
+  // without a 35 mm value the picture may have been resized and the camera tags then give the wrong scale. If they imply
+  // a picture narrower than a 1-inch sensor, an APS-C width is the likelier reading. Keep the others to try as well
+  let um = pitch, alts = [];
+  if (info.focal && !info.focal35) {
+    const long = Math.max(r.full.w, r.full.h);
+    um = pitch && pitch * long >= 12800 ? pitch : 23500 / long;
+    for (const v of [pitch, 23500 / long, 36000 / long]) if (v && [um, ...alts].every(u => Math.abs(Math.log(v / u)) > 0.04)) alts.push(v);
+  }
+  const k = r.full.w / r.W;
+  return {img: r.img, rgb: r.rgb, W: r.W, H: r.H, info, pixelUm: um ? um * k : null, altPixelUm: alts.map(v => v * k), bin: k, source: 'image', fullW: r.full.w};
 }
 
 /* ---------------- star detection ---------------- */
@@ -1031,8 +1044,32 @@ function detectStars(img, W, H, maxStars) {
     for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) { const L = cells.get((gx + a) + ',' + (gy + b)); if (L) for (const i of L) { const o = top[i]; if (o !== c && Math.hypot(o.x - c.x, o.y - c.y) < R) n++; } }
     return n < 5;
   });
-  const stars = keep.concat(cand.slice(2000));
+  const stars = skyOnly(keep.concat(cand.slice(2000)), img, W, H);
   return {stars: stars.slice(0, maxStars), sigma: sig, nAll: stars.length};
+}
+
+// drop detections on foreground. A star sits on smooth sky: the eight sectors of a ring around it have almost the
+// same level. On trees, roofs, snow, fences and their silhouettes they differ widely, also relative to the "star".
+function skyOnly(list, img, W, H) {
+  const R0 = 9, R1 = 14, ring = Array.from({length: 8}, () => []);
+  for (let dy = -R1; dy <= R1; dy++) for (let dx = -R1; dx <= R1; dx++) {
+    const d = Math.hypot(dx, dy);
+    if (d >= R0 && d <= R1 && ((dx + dy) & 1) === 0) ring[Math.min(7, Math.floor((Math.atan2(dy, dx) + Math.PI) / (Math.PI / 4)))].push(dy * W + dx);
+  }
+  const info = list.map(st => {
+    const x = Math.min(W - 1 - R1, Math.max(R1, Math.round(st.x))), y = Math.min(H - 1 - R1, Math.max(R1, Math.round(st.y))), i = y * W + x;
+    const m = ring.map(off => { const v = Float32Array.from(off, o => img[i + o]); v.sort(); return v[v.length >> 1]; }).sort((p, q) => p - q);
+    let peak = -Infinity;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) peak = Math.max(peak, img[i + dy * W + dx]);
+    return {spread: m[6] - m[1], peak: Math.max(1e-6, peak - (m[3] + m[4]) / 2)};
+  });
+  const sp = info.map(q => q.spread).sort((p, q) => p - q), ref = sp.length ? sp[Math.floor(0.3 * sp.length)] : 0;
+  const rough = info.map(q => q.spread > 3 * ref && q.spread > 0.3 * q.peak);
+  // in a region where most detections are rough, the rest are foreground too
+  const C = Math.max(48, Math.round(Math.max(W, H) / 24)), cells = new Map();
+  list.forEach((st, i) => { const k = Math.floor(st.x / C) + ',' + Math.floor(st.y / C), c = cells.get(k) || [0, 0]; c[0]++; if (rough[i]) c[1]++; cells.set(k, c); });
+  const out = list.filter((st, i) => { const c = cells.get(Math.floor(st.x / C) + ',' + Math.floor(st.y / C)); return !rough[i] && !(c[0] >= 4 && c[1] > 0.6 * c[0]); });
+  return out.length >= 30 ? out : list;                    // never leave too little to work with
 }
 
 /* ---------------- catalogue ---------------- */
@@ -1147,24 +1184,59 @@ function offsetPoint(ra0, de0, rho, theta) {   // point at distance rho (deg), b
 /* ---------------- quads ---------------- */
 function makeQuads(xs, ys) {
   const n = xs.length, quads = [], seen = new Set();
+  if (n < 4) return quads;
+  const d = new Array(6);
   for (let i = 0; i < n; i++) {
-    const nn = [];
-    for (let j = 0; j < n; j++) if (j !== i) nn.push([(xs[j] - xs[i]) ** 2 + (ys[j] - ys[i]) ** 2, j]);
-    if (nn.length < 3) continue;
-    nn.sort((a, b) => a[0] - b[0]);
-    const q = [i, nn[0][1], nn[1][1], nn[2][1]].sort((a, b) => a - b);
-    const key = q.join(',');
+    let j1 = -1, j2 = -1, j3 = -1, d1 = Infinity, d2 = Infinity, d3 = Infinity;
+    const xi = xs[i], yi = ys[i];
+    for (let j = 0; j < n; j++) {
+      const dx = xs[j] - xi, dy = ys[j] - yi, r = dx * dx + dy * dy;
+      if (r >= d3 || j === i) continue;
+      if (r < d1) { d3 = d2; j3 = j2; d2 = d1; j2 = j1; d1 = r; j1 = j; }
+      else if (r < d2) { d3 = d2; j3 = j2; d2 = r; j2 = j; }
+      else { d3 = r; j3 = j; }
+    }
+    if (j3 < 0) continue;
+    let a = i, b = j1, c = j2, e = j3, t;                    // sort the four indices
+    if (a > b) { t = a; a = b; b = t; } if (c > e) { t = c; c = e; e = t; }
+    if (a > c) { t = a; a = c; c = t; } if (b > e) { t = b; b = e; e = t; } if (b > c) { t = b; b = c; c = t; }
+    const key = ((a * 1024 + b) * 1024 + c) * 1024 + e;
     if (seen.has(key)) continue;
     seen.add(key);
-    const d = [];
-    for (let a = 0; a < 4; a++) for (let b = a + 1; b < 4; b++) d.push(Math.hypot(xs[q[a]] - xs[q[b]], ys[q[a]] - ys[q[b]]));
-    d.sort((a, b) => b - a);
-    if (d[0] <= 0) continue;
-    quads.push({L: d[0], r: [d[1] / d[0], d[2] / d[0], d[3] / d[0], d[4] / d[0], d[5] / d[0]],
-      x: (xs[q[0]] + xs[q[1]] + xs[q[2]] + xs[q[3]]) / 4, y: (ys[q[0]] + ys[q[1]] + ys[q[2]] + ys[q[3]]) / 4});
+    const ax = xs[a], ay = ys[a], bx = xs[b], by = ys[b], cx = xs[c], cy = ys[c], ex = xs[e], ey = ys[e];
+    d[0] = Math.sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by)); d[1] = Math.sqrt((ax - cx) * (ax - cx) + (ay - cy) * (ay - cy));
+    d[2] = Math.sqrt((ax - ex) * (ax - ex) + (ay - ey) * (ay - ey)); d[3] = Math.sqrt((bx - cx) * (bx - cx) + (by - cy) * (by - cy));
+    d[4] = Math.sqrt((bx - ex) * (bx - ex) + (by - ey) * (by - ey)); d[5] = Math.sqrt((cx - ex) * (cx - ex) + (cy - ey) * (cy - ey));
+    for (let p = 1; p < 6; p++) { const v = d[p]; let q = p - 1; while (q >= 0 && d[q] < v) { d[q + 1] = d[q]; q--; } d[q + 1] = v; }
+    const L = d[0];
+    if (L <= 0) continue;
+    quads.push({L, r: [d[1] / L, d[2] / L, d[3] / L, d[4] / L, d[5] / L], x: (ax + bx + cx + ex) / 4, y: (ay + by + cy + ey) / 4});
   }
   quads.sort((a, b) => a.r[0] - b.r[0]);
   return quads;
+}
+
+function makeQuadsDeep(xs, ys) {
+  const n = xs.length, out = [], seen = new Set();
+  for (let i = 0; i < n; i++) {
+    const nn = [];
+    for (let j = 0; j < n; j++) if (j !== i) nn.push([(xs[j] - xs[i]) ** 2 + (ys[j] - ys[i]) ** 2, j]);
+    nn.sort((a, b) => a[0] - b[0]);
+    const m = Math.min(5, nn.length);
+    for (let a = 0; a < m; a++) for (let b = a + 1; b < m; b++) for (let c = b + 1; c < m; c++) {
+      const q = [i, nn[a][1], nn[b][1], nn[c][1]].sort((u, v) => u - v), key = q.join(',');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const d = [];
+      for (let u = 0; u < 4; u++) for (let v = u + 1; v < 4; v++) d.push(Math.hypot(xs[q[u]] - xs[q[v]], ys[q[u]] - ys[q[v]]));
+      d.sort((u, v) => v - u);
+      if (d[0] <= 0) continue;
+      out.push({L: d[0], r: [d[1] / d[0], d[2] / d[0], d[3] / d[0], d[4] / d[0], d[5] / d[0]],
+        x: (xs[q[0]] + xs[q[1]] + xs[q[2]] + xs[q[3]]) / 4, y: (ys[q[0]] + ys[q[1]] + ys[q[2]] + ys[q[3]]) / 4});
+    }
+  }
+  out.sort((a, b) => a.r[0] - b.r[0]);
+  return out;
 }
 
 // similarity (optionally mirrored) z_c = A * z_i + B (complex); pairs [[xi,yi,xc,yc],...]
@@ -1197,6 +1269,8 @@ function terms(u, v, order) {
   const t = [1, u, v];
   if (order >= 2) t.push(u * u, u * v, v * v);
   if (order >= 3) t.push(u * u * u, u * u * v, u * v * v, v * v * v);
+  if (order >= 4) t.push(u * u * u * u, u * u * u * v, u * u * v * v, u * v * v * v, v * v * v * v);
+  if (order >= 5) t.push(u * u * u * u * u, u * u * u * u * v, u * u * u * v * v, u * u * v * v * v, u * v * v * v * v, v * v * v * v * v);
   return t;
 }
 function lsq(rows, ys) {   // normal equations, small systems
@@ -1298,6 +1372,7 @@ function matchStars(stars, wcs, catIdx, tolPx, radial) {
 }
 
 /* ---------------- solver ---------------- */
+const tileCache = new Map();
 async function solve(det, W, H, scaleNom, opts) {
   opts = opts || {};
   const tick = opts.progress || (async () => {});
@@ -1310,10 +1385,12 @@ async function solve(det, W, H, scaleNom, opts) {
   const NQ = Math.min(inC.length, opts.nq || Math.round(70 + 180 * Math.min(1, Math.max(0, (Rdeg0 - 3) / 9))));
   if (NQ < 10) throw new Error('too few stars near the centre of the frame');
   const sel = inC.slice(0, NQ);
-  const iq = makeQuads(sel.map(s => s.x - cx), sel.map(s => s.y - cy));
-  const Rdeg = Rpix * scaleNom / 3600;
+  const mq = opts.deep ? makeQuadsDeep : makeQuads;
+  const iq = mq(sel.map(s => s.x - cx), sel.map(s => s.y - cy));
+  const Rdeg = Math.atan(Rpix * scaleNom / AS) * R2D;       // true angle (differs on lenses wider than about 24 mm)
   const kLo = opts.kLo || 0.85, kHi = opts.kHi || 1.18, TOL = opts.tol || 0.012;
   const step = 0.6 * Rdeg;
+  const iqCache = new Map();
 
   let nTiles = 0, t0 = performance.now(), lastTick = t0;
   const hints = opts.hints || [];
@@ -1345,18 +1422,30 @@ async function solve(det, W, H, scaleNom, opts) {
   throw new Error('no match found (' + nTiles + ' sky areas checked). Check the focal length, or take a longer exposure.');
 
   function tryTile(ra0, de0) {
-    const idx = coneStars(ra0, de0, Rdeg, NQ);
-    if (idx.length < 8) return null;
-    const px = [], py = [];
-    const f = AS / scaleNom;
-    for (const k of idx) { const t = tanProj(CAT.ra[k], CAT.de[k], ra0, de0); px.push(t[0] * f); py.push(t[1] * f); }
-    const cq = makeQuads(px, py);
+    const key = ra0.toFixed(3) + ',' + de0.toFixed(3) + ',' + scaleNom.toFixed(3) + ',' + Rdeg.toFixed(3) + ',' + NQ + (opts.deep ? 'd' : '');
+    let tile = tileCache.get(key);
+    if (!tile) {
+      const idx = coneStars(ra0, de0, Rdeg, NQ), px = [], py = [], f = AS / scaleNom;
+      if (idx.length >= 8) for (const k of idx) { const t = tanProj(CAT.ra[k], CAT.de[k], ra0, de0); px.push(t[0] * f); py.push(t[1] * f); }
+      tile = {n: idx.length, cq: idx.length >= 8 ? mq(px, py) : null};
+      if (tileCache.size > 6000) tileCache.clear();
+      tileCache.set(key, tile);
+    }
+    if (tile.n < 8) return null;
+    const cq = tile.cq;
+    // sparse star list (long focal length): quads from the same number of image stars as the list has in this area
+    let q0 = iq;
+    if (tile.n < 0.8 * sel.length) {
+      const nk = Math.max(10, Math.round(tile.n / 5) * 5);
+      if (!iqCache.has(nk)) iqCache.set(nk, mq(sel.slice(0, nk).map(s => s.x - cx), sel.slice(0, nk).map(s => s.y - cy)));
+      q0 = iqCache.get(nk);
+    }
     const m = [];
     for (const q of cq) {
-      let lo = 0, hi = iq.length;
-      while (lo < hi) { const md = (lo + hi) >> 1; if (iq[md].r[0] < q.r[0] - TOL) lo = md + 1; else hi = md; }
-      for (let a = lo; a < iq.length && iq[a].r[0] <= q.r[0] + TOL; a++) {
-        const p = iq[a], k = q.L / p.L;
+      let lo = 0, hi = q0.length;
+      while (lo < hi) { const md = (lo + hi) >> 1; if (q0[md].r[0] < q.r[0] - TOL) lo = md + 1; else hi = md; }
+      for (let a = lo; a < q0.length && q0[a].r[0] <= q.r[0] + TOL; a++) {
+        const p = q0[a], k = q.L / p.L;
         if (k < kLo || k > kHi) continue;
         if (Math.abs(p.r[1] - q.r[1]) > TOL || Math.abs(p.r[2] - q.r[2]) > TOL || Math.abs(p.r[3] - q.r[3]) > TOL || Math.abs(p.r[4] - q.r[4]) > TOL) continue;
         m.push([p.x, p.y, q.x, q.y, k]);
@@ -1400,7 +1489,7 @@ async function solve(det, W, H, scaleNom, opts) {
   function refine(wcs, nVerify, chance, sim) {
     // grow outward from the centre, raising the polynomial order as the matched area grows
     let c = wcs.pix2sky(cx, cy);
-    const Rn = Math.hypot(W, H) / 2, diag = Rn * scaleNom / 3600;
+    const Rn = Math.hypot(W, H) / 2, diag = Math.atan(Rn * scaleNom / AS) * R2D;
     const maxOrder = 3;                                   // raw files carry the lens distortion at every focal length
     const catIdx = coneStars(c[0], c[1], diag * 1.15, Math.max(600, 4 * stars.length));
     const pxDeg = 3600 / scaleNom, stages = [];           // [radius px, order, tolerance px]
@@ -1422,6 +1511,27 @@ async function solve(det, W, H, scaleNom, opts) {
       wcs = fitWCS(W, H, pairs, c[0], c[1], order);
       c = wcs.pix2sky(cx, cy);
     }
+    // polish: match all stars again from this solution (wider tolerance first) and keep the best result; wide lenses
+    // may take a 4th / 5th order term when there are enough stars to hold it
+    const wideOrd = 2 * diag > 55 ? 5 : 2 * diag > 30 ? 4 : 3;
+    const within = (w, tol) => matchStars(stars, w, catIdx, tol, 0).pairs;
+    const score = w => { let v = 0; for (const p of within(w, 3)) v += 1 / (1 + p[4] * p[4]); return v; };
+    let bestW = wcs, bestS = score(wcs), bestPairs = pairs, work = wcs;
+    for (const tol of [8, 5, 4, 3, 2.5, 2, 2]) {
+      let m = within(work, tol);
+      if (m.length < 10) break;
+      const order = m.length >= 150 ? wideOrd : m.length >= 90 ? Math.min(wideOrd, 4) : m.length >= 40 ? 3 : m.length >= 20 ? 2 : 1;
+      let w2 = fitWCS(W, H, m, c[0], c[1], order);
+      const res = m.map(p => { const q = w2.sky2pix(p[2], p[3]); return q ? Math.hypot(q[0] - p[0], q[1] - p[1]) : 99; });
+      const med = res.slice().sort((a, b) => a - b)[res.length >> 1];
+      m = m.filter((p, i) => res[i] < Math.max(1, 3 * med));
+      if (m.length < 10) break;
+      work = fitWCS(W, H, m, c[0], c[1], order);
+      const v = score(work);
+      if (opts.debug) opts.debug.push(['polish', tol, order, m.length, v]);
+      if (v > bestS * 1.002) { bestS = v; bestW = work; bestPairs = m; c = work.pix2sky(cx, cy); }
+    }
+    wcs = bestW; pairs = bestPairs; c = wcs.pix2sky(cx, cy);
     // final check against chance: expected random coincidences for this many stars and catalogue entries
     const nProj = matchStars([], wcs, catIdx, 2, 0).nProj;
     const chanceAll = stars.length * nProj / (W * H) * Math.PI * 4;
@@ -1438,9 +1548,770 @@ async function solve(det, W, H, scaleNom, opts) {
     const px1 = wcs.sky2pix(...offsetPoint(c[0], c[1], 0.01, 0)), px2 = wcs.sky2pix(...offsetPoint(c[0], c[1], 0.01, 90));
     const nv = [px1[0] - cx, px1[1] - cy], ev = [px2[0] - cx, px2[1] - cy];
     const mirrored = (nv[0] * ev[1] - nv[1] * ev[0]) > 0;       // north->east clockwise on screen = mirrored
-    return {wcs, ra: c[0], de: c[1], scale, rot, mirrored, nMatch: pairs.length, rmsPx: rms, rmsArcsec: rms * scale,
+    return {pairs, wcs, ra: c[0], de: c[1], scale, rot, mirrored, nMatch: pairs.length, rmsPx: rms, rmsArcsec: rms * scale,
       fieldW: W * scale / 3600, fieldH: H * scale / 3600, kScale: scale / scaleNom, nVerify, chance};
   }
+}
+
+/* ---------------- solving photos with foreground, wide lenses or a doubtful focal length ---------------- */
+// lens models: image radius (in focal lengths) -> pinhole radius. k: r(1 + k r^2); 'fish': equidistant fisheye
+const LENS = {
+  none: {u: r => r, d: r => r},
+  barrel: {u: r => r * (1 + 0.07 * r * r)},
+  pin: {u: r => r * (1 - 0.05 * r * r)},
+  fish: {u: r => Math.tan(Math.min(r, 1.45)), d: r => Math.atan(r)}
+};
+function inverse(u) {                                            // invert by Newton
+  return ru => {
+    let r = ru;
+    for (let i = 0; i < 8; i++) { const f = u(r) - ru, g = (u(r + 1e-5) - u(r - 1e-5)) / 2e-5; if (!(g > 0.2)) break; r -= f / g; }
+    return r;
+  };
+}
+for (const k of ['barrel', 'pin']) LENS[k].d = inverse(LENS[k].u);
+function radialLens(k) { const u = r => r * (1 + k * Math.min(r * r, 3)); return {u, d: inverse(u)}; }
+function radialMap(fn, x, y, cx, cy, fpx) {
+  const dx = x - cx, dy = y - cy, r = Math.hypot(dx, dy) / fpx;
+  if (!r) return [x, y];
+  const s = fn(r) / r;
+  return [cx + dx * s, cy + dy * s];
+}
+
+// stars of one part of the picture as a virtual camera pointing there sees them (exact re-projection)
+function windowOf(stars, W, H, fpx, ox, oy, Rw) {
+  const cx = W / 2, cy = H / 2;
+  const unit = v => { const l = Math.hypot(v[0], v[1], v[2]); return [v[0] / l, v[1] / l, v[2] / l]; };
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const a = unit([ox - cx, oy - cy, fpx]), e1 = unit(cross([0, 1, 0], a)), e2 = cross(a, e1);
+  const size = Math.round(2 * Rw), out = [];
+  for (const s of stars) {
+    const v = [s.x - cx, s.y - cy, fpx], z = v[0] * a[0] + v[1] * a[1] + v[2] * a[2];
+    const x = size / 2 + fpx * (v[0] * e1[0] + v[1] * e1[1] + v[2] * e1[2]) / z;
+    const y = size / 2 + fpx * (v[0] * e2[0] + v[1] * e2[1] + v[2] * e2[2]) / z;
+    if (x >= 0 && y >= 0 && x < size && y < size) out.push({x, y, f: s.f});
+  }
+  const back = (x, y) => {
+    const u = (x - size / 2) / fpx, w = (y - size / 2) / fpx, v = [0, 1, 2].map(i => a[i] + u * e1[i] + w * e2[i]);
+    return [cx + fpx * v[0] / v[2], cy + fpx * v[1] / v[2]];
+  };
+  return {det: {stars: out}, size, back};
+}
+
+// parts of the picture to try, best first: where there are many stars (away from foreground and cloud)
+function skyWindows(stars, W, H) {
+  const Rw = 0.33 * Math.min(W, H), list = [];
+  for (let iy = 0; iy < 5; iy++) for (let ix = 0; ix < 5; ix++) {
+    const ox = Rw + (W - 2 * Rw) * ix / 4, oy = Rw + (H - 2 * Rw) * iy / 4;
+    // brighter detections count for more; the upper part of a picture is more often sky
+    const C = Rw / 4, cells = new Map();
+    for (const s of stars) if (Math.hypot(s.x - ox, s.y - oy) < Rw) { const k = Math.floor(s.x / C) + ',' + Math.floor(s.y / C); cells.set(k, (cells.get(k) || 0) + 1); }
+    let n = 0;
+    for (const v of cells.values()) n += Math.min(v, 6);
+    list.push({ox, oy, Rw, n: n * (1.25 - 0.5 * oy / H)});
+  }
+  list.sort((p, q) => q.n - p.n);
+  const pick = [];
+  for (const w of list) if (w.n >= 20 && pick.every(p => Math.hypot(p.ox - w.ox, p.oy - w.oy) > 0.8 * Rw)) pick.push(w);
+  return pick.slice(0, 5);
+}
+
+// from a solution of one window: grow the match over the whole picture (pinhole coordinates U)
+function growWhole(stars, U, W, H, seed, scaleNom, fpx, lens) {
+  const cx = W / 2, cy = H / 2;
+  let sx = 0, sy = 0; for (const p of seed) { sx += p[0]; sy += p[1]; } sx /= seed.length; sy /= seed.length;
+  const m0 = seed.reduce((a, p) => a + Math.hypot(p[0] - sx, p[1] - sy), 0) / seed.length;
+  const mid = tanInv(0, 0, seed[0][2], seed[0][3]);
+  let ra0 = 0, de0 = 0;
+  { let v = [0, 0, 0]; for (const p of seed) { const a = p[2] * D2R, d = p[3] * D2R; v[0] += Math.cos(d) * Math.cos(a); v[1] += Math.cos(d) * Math.sin(a); v[2] += Math.sin(d); }
+    ra0 = (Math.atan2(v[1], v[0]) * R2D + 360) % 360; de0 = Math.atan2(v[2], Math.hypot(v[0], v[1])) * R2D; }
+  void mid;
+  const catIdx = coneStars(ra0, de0, Math.min(85, Math.atan(Math.hypot(W, H) * scaleNom / AS) * R2D), 6000);
+  let wcs = fitWCS(W, H, seed, ra0, de0, seed.length >= 30 ? 2 : 1), pairs = seed;
+  const Rn = Math.hypot(W, H);
+  for (let rad = Math.max(1.5 * m0, 0.15 * Rn), last = 0; last < 3; rad *= 1.2) {
+    if (rad > Rn) last++;
+    const sub = U.filter(q => Math.hypot(q.x - sx, q.y - sy) <= rad);
+    const m = matchStars(sub, wcs, catIdx, last > 1 ? 3 : 5, 0).pairs;
+    if (m.length < 10) continue;
+    const order = m.length >= 200 && rad > 0.7 * Rn ? 5 : m.length >= 120 && rad > 0.5 * Rn ? 4 : m.length >= 60 && rad > 0.35 * Rn ? 3 : m.length >= 25 ? 2 : 1;
+    let w2 = fitWCS(W, H, m, ra0, de0, order);
+    const res = m.map(p => { const q = w2.sky2pix(p[2], p[3]); return q ? Math.hypot(q[0] - p[0], q[1] - p[1]) : 99; });
+    const med = res.slice().sort((a, b) => a - b)[res.length >> 1];
+    pairs = m.filter((p, i) => res[i] < Math.max(1.5, 3 * med));
+    if (pairs.length < 10) return null;
+    wcs = fitWCS(W, H, pairs, ra0, de0, order);
+  }
+  const fin = matchStars(U, wcs, catIdx, 3, 0);
+  const chance = U.length * fin.nProj / (W * H) * Math.PI * 9;
+  if (fin.pairs.length < Math.max(20, 4 * chance)) return null;
+  // the answer in picture pixels (through the lens model)
+  const w = wcs, L = LENS[lens];
+  const out = {W, H, ra0: w.ra0, de0: w.de0, order: w.order,
+    pix2sky: (x, y) => { const p = radialMap(L.u, x, y, cx, cy, fpx); return w.pix2sky(p[0], p[1]); },
+    sky2pix: (ra, de) => { const p = w.sky2pix(ra, de); return p ? radialMap(L.d, p[0], p[1], cx, cy, fpx) : null; }};
+  const c = out.pix2sky(cx, cy), e = out.pix2sky(cx + 1, cy), n = out.pix2sky(cx, cy + 1), up = out.pix2sky(cx, cy - 10);
+  const scale = Math.sqrt(sep(c[0], c[1], e[0], e[1]) * sep(c[0], c[1], n[0], n[1])) * 3600;
+  const rms = Math.sqrt(fin.pairs.reduce((a, p) => a + p[4] * p[4], 0) / fin.pairs.length);
+  return {wcs: out, ra: c[0], de: c[1], scale, rot: ((bearing(c[0], c[1], up[0], up[1]) % 360) + 360) % 360, nMatch: fin.pairs.length,
+    rmsPx: rms, rmsArcsec: rms * scale, fieldW: W * scale / 3600, fieldH: H * scale / 3600, kScale: scale / scaleNom, chance, lens,
+    pairs: fin.pairs};
+}
+
+async function solveWindow(det, W, H, pixelUm, focal, win, lens, opts) {
+  const cx = W / 2, cy = H / 2, fpx = focal * 1000 / pixelUm, scale = 206.265 * pixelUm / focal, L = LENS[lens];
+  const undistort = l => det.stars.map(s => { const p = radialMap(LENS[l].u, s.x, s.y, cx, cy, fpx); return {x: p[0], y: p[1], f: s.f}; });
+  const U = undistort(lens);
+  const o = radialMap(L.u, win.ox, win.oy, cx, cy, fpx);
+  const V = windowOf(U, W, H, fpx, o[0], o[1], win.Rw);
+  const sol = await solve(V.det, V.size, V.size, scale, opts);
+  const seed = sol.pairs.map(p => { const q = V.back(p[0], p[1]); return [q[0], q[1], p[2], p[3]]; });
+  let full = growWhole(det.stars, U, W, H, seed, scale, fpx, lens);
+  // fit the lens: from the same matches, try radial terms and keep the one that explains the most stars
+  const from = full ? full.pairs : sol.pairs.map(p => { const q = V.back(p[0], p[1]), o2 = radialMap(L.d, q[0], q[1], cx, cy, fpx); return [o2[0], o2[1], p[2], p[3]]; });
+  const value = r => r ? r.nMatch / (1 + r.rmsPx * r.rmsPx) : 0;
+  for (const k of [-0.1, -0.06, -0.03, 0, 0.03, 0.07, 0.11, 0.15, 0.2]) {
+    const name = 'k' + k;
+    if (!LENS[name]) LENS[name] = radialLens(k);
+    const sd = from.map(p => { const q = radialMap(LENS[name].u, p[0], p[1], cx, cy, fpx); return [q[0], q[1], p[2], p[3]]; });
+    const r = growWhole(det.stars, undistort(name), W, H, sd, scale, fpx, name);
+    if (value(r) > value(full)) full = r;
+  }
+  if (!full) throw new Error('no match found (window solution did not hold over the picture)');
+  full.mirrored = sol.mirrored; full.tiles = sol.tiles;
+  return full;
+}
+
+// detections closer together than this are pieces of one trailed or bloated star: keep the brightest
+function mergeClose(det, W, H) {
+  const R = 0.008 * Math.max(W, H), keep = [];
+  for (const s of det.stars) if (keep.every(k => Math.hypot(k.x - s.x, k.y - s.y) > R)) keep.push(s);
+  return {stars: keep};
+}
+
+/* solve without trusting the focal length or the whole frame. focal = real focal length in mm, or null/0 when the
+   photo has none. opts as for solve (hints, progress), plus maxMs (give-up time). The result carries focalUsed. */
+async function searchAuto(det, W, H, pixelUm, focal, opts) {
+  opts = opts || {};
+  const hints = opts.hints || [];
+  const diagMm = Math.hypot(W, H) * pixelUm / 1000, shortMm = Math.min(W, H) * pixelUm / 1000;
+  const f35mm = f35 => f35 * diagMm / 43.27;
+  const ladder = [18, 23, 29, 36, 45, 57, 72, 90, 112, 140, 175, 220, 280, 350, 440, 550, 700, 880, 1100, 1400, 14, 11].map(f35mm);
+  const wide = f => Math.atan(shortMm / 2 / f) * R2D > 14;
+  const wins = skyWindows(det.stars, W, H), merged = mergeClose(det, W, H);
+  const makePlan = focal => {
+  const plan = [], done = new Set();
+  const near = focal ? ladder.slice().sort((a, b) => Math.abs(Math.log(a / focal)) - Math.abs(Math.log(b / focal))).filter(f => Math.abs(Math.log(f / focal)) > 0.1).slice(0, 4) : [];
+  // {f, allSky, deep, det, win, lens, ms: time slice}
+  const add = a => { const k = [Math.round(25 * Math.log(a.f)), a.allSky, !!a.deep, a.det === merged, a.win ? wins.indexOf(a.win) : -1, a.det === merged, a.lens || ''].join(); if (!done.has(k)) { done.add(k); plan.push(a); } };
+  const windows = (f, nw, lens, ms, d) => { for (const win of wins.slice(0, nw)) add({f, allSky: true, win, lens, ms, det: d || det}); };
+  if (focal) {
+    if (hints.length) for (const m of [1, 0.8, 1.25, 1 / 1.5, 1.5]) add({f: focal * m, allSky: false, det, ms: 2500});
+    if (hints.length) add({f: focal, allSky: false, deep: true, det, ms: 2500});
+    add({f: focal, allSky: true, det, ms: wide(focal) ? 2500 : 5000});
+    if (wide(focal)) {
+      for (const m of [1, 1.19]) {
+        windows(focal * m, 2, 'none', 1300); windows(focal * m, 2, 'barrel', 1300);
+        if (m === 1) for (const f of near.slice(0, 2)) add({f, allSky: true, det, ms: 1500});
+      }
+      windows(focal, 3, 'fish', 1000, merged);
+      windows(focal, 2, 'none', 1000, merged);
+      for (const m of [0.86, 1.4]) { windows(focal * m, 2, 'none', 1000); windows(focal * m, 1, 'barrel', 1000); }
+      windows(focal, 2, 'fish', 1000);
+      windows(focal, 1, 'pin', 1000);
+      add({f: focal, allSky: true, det: merged, ms: 1000});
+      windows(focal, 5, 'none', 1000);
+    } else {
+      for (const f of near) add({f, allSky: true, det, ms: 4800});
+      add({f: focal, allSky: true, deep: true, det, ms: 3000});
+    }
+  }
+  // the ladder, nearest to the given focal length first; few stars (cloud) cannot repay a long search
+  if (det.stars.length >= 50 || !focal) {
+    const rest = focal ? ladder.slice().sort((a, b) => Math.abs(Math.log(a / focal)) - Math.abs(Math.log(b / focal))) : ladder;
+    if (hints.length) for (const f of rest) add({f, allSky: false, det, ms: 2000});
+    for (const f of rest) {
+      add({f, allSky: true, det, ms: focal ? 3000 : wide(f) ? 2500 : 8000});
+    }
+  }
+  return plan;
+  };
+  // another possible pixel pitch is the same as another focal length at the first pitch
+  const own = makePlan(focal);
+  const others = (focal && opts.altPixelUm || []).map(um => makePlan(focal * pixelUm / um));
+  // first every scale once, then one turn of the stated scale between turns of the others
+  const plan = [];
+  if (others.length) {
+    plan.push(own.shift(), ...others.map(p => p.shift()));
+    for (let i = 0; own.length || others.some(p => p.length); i++) {
+      for (let j = 0; j < 2 && own.length; j++) plan.push(own.shift());
+      const p = others[i % others.length];
+      if (p.length) plan.push(p.shift());
+    }
+  } else plan.push(...own);
+  const budget = opts.maxMs || (focal ? 30000 : 120000), user = opts.progress;
+  let t0 = performance.now();
+  let end = 0, userStop = false;
+  const progress = async msg => {
+    if (user && await user(msg) === 'cancel') { userStop = true; return 'cancel'; }
+    return performance.now() > end ? 'cancel' : undefined;
+  };
+  let best = null, nBest = 0;
+  // longest plausible diagonal field (deg) over the possible pixel pitches
+  const maxDiag = !focal ? 180 : Math.max(...[pixelUm, ...(opts.altPixelUm || [])].map(um => 2 * Math.atan(Math.hypot(W, H) * um / 2000 / focal) * R2D));
+  let wideDone = det.stars.length < 20;
+  const tryWide = async () => {
+    wideDone = true;
+    const left = t0 + budget - performance.now();
+    if (left < 500) return null;
+    end = t0 + budget;
+    // without a focal length, or for a long lens, the older plan keeps its full time: the index time is added on top
+    const w0 = performance.now(), extra = !focal || maxDiag <= 25;
+    try {
+      const sol = await solveWide(det, W, H, {progress, debug: opts.debug, focalPx: focal ? focal * 1000 / pixelUm : 0, maxMs: Math.min(left, opts.wideMs || (maxDiag > 25 ? 0.6 * Math.min(budget, 60000) : 5000))});
+      sol.focalUsed = sol.kScale ? focal && sol.fieldW ? W * pixelUm / 1000 / (2 * Math.tan(sol.fieldW * D2R / 2)) : null : null;
+      sol.via = 'index';
+      // a loose fit: the older matcher, started at this pointing and scale, has a more flexible polynomial; keep the better
+      if (sol.rmsPx > 0.7) {
+        const value = s => s.nMatch / (0.2 + s.rmsPx * s.rmsPx);
+        for (const m of [1, 1.04]) {
+          end = performance.now() + 2500;
+          try {
+            const s2 = await solve(det, W, H, sol.scale * m, {hints: [{ra: sol.ra, de: sol.de, radius: 4, label: 'index'}], allSky: false, progress});
+            if (sep(s2.ra, s2.de, sol.ra, sol.de) < 3 && s2.rmsPx < sol.rmsPx && value(s2) > value(sol)) { s2.via = 'index + sky'; return s2; }
+          } catch (e) { if (userStop) throw new Error('cancelled'); }
+        }
+      }
+      return sol;
+    } catch (e) {
+      if (userStop || e.message === 'cancelled') throw new Error('cancelled');
+      if (opts.debug) opts.debug.push(['wide', e.message]);
+      if (extra) t0 += performance.now() - w0;
+      return null;
+    }
+  };
+  if (maxDiag > 25) { const s = await tryWide(); if (s) return s; }
+  for (const a of plan) {
+    if (!wideDone && performance.now() - t0 > 8000) { const s = await tryWide(); if (s) return s; }
+    if (!a.allSky && !hints.length) continue;
+    const now = performance.now();
+    if (now - t0 > budget) break;
+    end = Math.min(now + a.ms * Math.max(1, Math.min(budget, 60000) / 15000), t0 + budget);   // longer budget, longer turns (up to 60 s)
+    const o = Object.assign({}, opts, {tol: a.win ? 0.018 : opts.tol, hints: a.win ? [] : hints, allSky: a.allSky, deep: a.deep, progress});
+    try {
+      const sol = a.win ? await solveWindow(a.det, W, H, pixelUm, a.f, a.win, a.lens, o)
+        : await solve(a.det, W, H, 206.265 * pixelUm / a.f, o);
+      sol.focalUsed = a.f; sol.via = (a.win ? 'window ' + a.lens : a.deep ? 'deep' : a.det === merged ? 'merged' : a.allSky ? 'sky' : 'hint');
+      if (!a.win || sol.rmsPx < 0.7) return sol;
+      if (sol.rmsPx > 1.3) continue;                          // random matches average about 2 px: not trustworthy
+      const v = s => s.nMatch / (0.2 + s.rmsPx * s.rmsPx);
+      if (!best || v(sol) > v(best)) best = sol;
+      if (++nBest >= 3) return best;
+    } catch (e) {
+      if (userStop) throw new Error('cancelled');
+      if (det.stars.length < 12) throw e;
+    }
+  }
+  if (best) return best;
+  if (!wideDone) { const s = await tryWide(); if (s) return s; }
+  throw new Error('no match found within ' + Math.round((performance.now() - t0) / 1000) + ' s. Check the focal length, or take a longer exposure.');
+}
+
+/* A solution can be right in one part of the picture and wrong in another. In each cell of a 4 x 3 grid, fit a local
+   shift + linear term to the nearby catalogue stars: if that explains clearly more detections than the solution itself,
+   the solution is off there by the size of the local correction. Cells with no stars (foreground) gain nothing. */
+function regionCheck(stars, pts, W, H, rms) {
+  const NX = W >= H ? 4 : 3, NY = W >= H ? 3 : 4, diag = Math.hypot(W, H);
+  const TOL = 2, REACH = Math.max(14, 0.008 * diag), bad = [], unchecked = [];
+  const boxes = [{gx: -1, gy: -1, x0: 0.33 * W, x1: 0.67 * W, y0: 0.33 * H, y1: 0.67 * H}];     // the middle, then the grid
+  for (let gy = 0; gy < NY; gy++) for (let gx = 0; gx < NX; gx++) boxes.push({gx, gy, x0: gx * W / NX, x1: (gx + 1) * W / NX, y0: gy * H / NY, y1: (gy + 1) * H / NY});
+  for (const {gx, gy, x0, x1, y0, y1} of boxes) {
+    const d = stars.filter(s => s.x >= x0 && s.x < x1 && s.y >= y0 && s.y < y1);
+    if (d.length < 10) continue;
+    const c = pts.filter(p => p[0] >= x0 - REACH && p[0] < x1 + REACH && p[1] >= y0 - REACH && p[1] < y1 + REACH);
+    if (c.length < 8) { if (d.length >= 20) unchecked.push({gx, gy}); continue; }
+    const near = d.map(s => c.filter(p => Math.abs(p[0] - s.x) < REACH && Math.abs(p[1] - s.y) < REACH));
+    // pairs (detection, nearest catalogue star) after mapping the detection with T
+    const match = (T, tol) => {
+      const out = [];
+      d.forEach((s, i) => {
+        const [u, v] = T(s.x, s.y);
+        let bd = tol * tol, b = null;
+        for (const p of near[i]) { const q = (p[0] - u) ** 2 + (p[1] - v) ** 2; if (q < bd) { bd = q; b = p; } }
+        if (b) out.push([s.x, s.y, b[0], b[1]]);
+      });
+      return out;
+    };
+    const n0 = match((x, y) => [x, y], TOL).length;
+    // most common offsets between detections and catalogue stars
+    const vote = new Map();
+    d.forEach((s, i) => { for (const p of near[i]) { const k = Math.round((p[0] - s.x) / 3) + ',' + Math.round((p[1] - s.y) / 3); vote.set(k, (vote.get(k) || 0) + 1); } });
+    const top = [...vote].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k]) => k.split(',').map(v => 3 * v));
+    let best = {n: 0, off: 0};
+    for (const [dx, dy] of top) {
+      let T = (x, y) => [x + dx, y + dy];
+      for (const tol of [5, 4, 3, 2.5]) {
+        const m = match(T, tol);
+        if (m.length < 6) break;
+        // least squares: offset = a + b (x - mx) + c (y - my), for each axis
+        let mx = 0, my = 0, au = 0, av = 0;
+        for (const p of m) { mx += p[0]; my += p[1]; au += p[2] - p[0]; av += p[3] - p[1]; }
+        mx /= m.length; my /= m.length; au /= m.length; av /= m.length;
+        let sxx = 0, sxy = 0, syy = 0, xu = 0, yu = 0, xv = 0, yv = 0;
+        for (const p of m) {
+          const x = p[0] - mx, y = p[1] - my, u = p[2] - p[0] - au, v = p[3] - p[1] - av;
+          sxx += x * x; sxy += x * y; syy += y * y; xu += x * u; yu += y * u; xv += x * v; yv += y * v;
+        }
+        const det = sxx * syy - sxy * sxy || 1;
+        const bu = (syy * xu - sxy * yu) / det, cu = (sxx * yu - sxy * xu) / det, bv = (syy * xv - sxy * yv) / det, cv = (sxx * yv - sxy * xv) / det;
+        T = (x, y) => [x + au + bu * (x - mx) + cu * (y - my), y + av + bv * (x - mx) + cv * (y - my)];
+      }
+      const m = match(T, TOL);
+      if (m.length > best.n) {
+        const off = m.map(p => { const q = T(p[0], p[1]); return Math.hypot(q[0] - p[0], q[1] - p[1]); }).sort((a, b) => a - b);
+        best = {n: m.length, off: off[off.length >> 1]};
+      }
+    }
+    const chance = d.length * c.length / ((x1 - x0 + 2 * REACH) * (y1 - y0 + 2 * REACH)) * Math.PI * TOL * TOL;
+    if (best.n >= Math.max(8, 4 * chance + 5, 1.4 * n0 + 3) && best.off > Math.max(2, 2 * rms)) bad.push({gx, gy, off: best.off});
+    else if (d.length >= 20 && n0 <= Math.max(0.05 * d.length, chance + 2)) unchecked.push({gx, gy});
+  }
+  return {bad, unchecked, NX, NY};
+}
+/* sets sol.loose and, when part of the picture cannot be trusted, sol.warn = {level, centre, text}.
+   level 'partial': measured to be off there (or a loose fit overall); 'unchecked': many detections there but none
+   confirmed (a wrong fit, or just foreground). centre: the middle of the picture is affected too. */
+function assessSolution(det, W, H, sol) {          // det: more stars than the solver used make a better check
+  const C = CAT, diag = Math.hypot(sol.fieldW, sol.fieldH) / 2, pts = [];
+  for (const k of coneStars(sol.ra, sol.de, Math.min(85, diag * 1.15), Math.max(2000, 3 * det.stars.length))) {
+    const p = sol.wcs.sky2pix(C.ra[k], C.de[k]);
+    if (p && p[0] >= -20 && p[1] >= -20 && p[0] < W + 20 && p[1] < H + 20) pts.push(p);
+  }
+  const q = regionCheck(det.stars, pts, W, H, sol.rmsPx);
+  const mid = c => { if (c.gx < 0) return true; const x = (c.gx + 0.5) / q.NX, y = (c.gy + 0.5) / q.NY; return Math.abs(x - 0.5) < 0.2 && Math.abs(y - 0.5) < 0.2; };
+  const word = c => {
+    if (c.gx < 0) return 'middle';
+    const x = (c.gx + 0.5) / q.NX, y = (c.gy + 0.5) / q.NY;
+    const v = y < 0.34 ? 'top' : y > 0.66 ? 'bottom' : '', h = x < 0.34 ? 'left' : x > 0.66 ? 'right' : '';
+    return v && h ? v + ' ' + h : v || (h ? h + ' side' : 'middle');
+  };
+  const where = list => Array.from(new Set(list.map(word))).join(', ');
+  sol.loose = !!sol.loose || sol.rmsPx > 1;
+  sol.warn = null;
+  if (sol.loose || q.bad.length) {
+    sol.warn = {level: 'partial', centre: sol.loose || q.bad.some(mid), text: 'Only partly accurate. '
+      + (q.bad.length ? 'Positions are off in the ' + where(q.bad) + ' of the picture. ' : 'The star fit is loose. ')
+      + (q.bad.some(mid) ? 'Even the centre position may be wrong: do not rely on it.'
+        : 'The pointing near the centre is probably right, but do not rely on labels or coordinates away from it.')};
+  } else if (q.unchecked.length) {
+    sol.warn = {level: 'unchecked', centre: q.unchecked.some(mid), text: 'No stars could be confirmed in the ' + where(q.unchecked)
+      + ' of the picture. If that part is sky (not ground, trees or cloud), do not rely on positions there.'};
+  }
+  return sol;
+}
+
+async function solveAuto(det, W, H, pixelUm, focal, opts) {
+  const sol = await searchAuto(det, W, H, pixelUm, focal, opts);
+  return assessSolution(opts && opts.checkStars ? {stars: opts.checkStars} : det, W, H, sol);
+}
+
+/* ---------------- all-sky pattern index for wide fields ----------------
+   Quads of bright stars over the whole sky, hashed by the five ratios of their six chord lengths (scale invariant).
+   Quads of detections are looked up; each hit gives focal length and pointing, which is checked against more stars,
+   fitted with one radial term and handed to growWhole. No focal length or position is needed. */
+const IX_R = [6, 12, 24];                       // pattern radii (deg); stars of one level are at least R/4 apart
+const IX_NB = 7, IX_TOL = 0.012, IX_BIN = 0.05, IX_BUCKETS = 1 << 18;
+const VF_MAG = [5, 6, 7];                       // catalogue depths used to check a hit
+let IX = null;
+
+function unitVec(ra, de) { const a = ra * D2R, d = de * D2R; return [Math.cos(d) * Math.cos(a), Math.cos(d) * Math.sin(a), Math.sin(d)]; }
+
+// stars in cubic cells of side >= the largest query distance
+function vecGrid(xyz, list, size) {
+  const n = Math.ceil(2 / size) + 1, cells = new Map();
+  const key = (i, j, k) => (i * n + j) * n + k;
+  for (const s of list) {
+    const k = key(Math.floor((xyz[3 * s] + 1) / size), Math.floor((xyz[3 * s + 1] + 1) / size), Math.floor((xyz[3 * s + 2] + 1) / size));
+    let c = cells.get(k); if (!c) cells.set(k, c = []); c.push(s);
+  }
+  return {size, cells, key, list};
+}
+// nearest star within chord distance r (r <= size / 2): only the 8 cells around the point can hold it
+function nearest(g, xyz, x, y, z, r) {
+  const f = v => { const t = (v + 1) / g.size, i = Math.floor(t); return t - i < 0.5 ? i - 1 : i; };
+  const i0 = f(x), j0 = f(y), k0 = f(z);
+  let best = -1, bd = r * r;
+  for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) for (let c = 0; c < 2; c++) {
+    const L = g.cells.get(g.key(i0 + a, j0 + b, k0 + c)); if (!L) continue;
+    for (const s of L) { const dx = xyz[3 * s] - x, dy = xyz[3 * s + 1] - y, dz = xyz[3 * s + 2] - z, d = dx * dx + dy * dy + dz * dz; if (d < bd) { bd = d; best = s; } }
+  }
+  return best;
+}
+
+// vertex order (by summed distance to the others, so the two lists correspond) and the five sorted ratios
+const QD = new Float64Array(6), QS = new Float64Array(4), QO = [0, 1, 2, 3], QR = new Float64Array(5);
+const PAIRS = [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]];
+function quadCode(P, a, b, c, d) {              // P: flat unit vectors; returns the longest chord
+  const id = [a, b, c, d];
+  QS.fill(0);
+  for (let e = 0; e < 6; e++) {
+    const i = PAIRS[e][0], j = PAIRS[e][1], p = 3 * id[i], q = 3 * id[j];
+    const v = Math.sqrt((P[p] - P[q]) ** 2 + (P[p + 1] - P[q + 1]) ** 2 + (P[p + 2] - P[q + 2]) ** 2);
+    QD[e] = v; QS[i] += v; QS[j] += v;
+  }
+  for (let i = 0; i < 4; i++) QO[i] = i;
+  for (let i = 1; i < 4; i++) { const t = QO[i]; let j = i - 1; while (j >= 0 && QS[QO[j]] > QS[t]) { QO[j + 1] = QO[j]; j--; } QO[j + 1] = t; }
+  for (let i = 1; i < 6; i++) { const t = QD[i]; let j = i - 1; while (j >= 0 && QD[j] < t) { QD[j + 1] = QD[j]; j--; } QD[j + 1] = t; }
+  for (let i = 0; i < 5; i++) QR[i] = QD[i + 1] / QD[0];
+  return QD[0];
+}
+const bucketOf = (a, b, c, d, e) => ((((a * 31 + b) * 31 + c) * 31 + d) * 31 + e) % IX_BUCKETS;
+
+function buildIndex() {
+  if (IX && IX.cat === CAT) return IX;
+  const t0 = performance.now(), C = CAT;
+  const bright = [];
+  for (let k = 0; k < C.n; k++) if (C.mag[k] < 8.6) bright.push(k);
+  bright.sort((a, b) => C.mag[a] - C.mag[b]);
+  const n = bright.length, xyz = new Float64Array(3 * n), mag = new Float32Array(n);
+  for (let s = 0; s < n; s++) { const k = bright[s]; xyz.set(unitVec(C.ra[k], C.de[k]), 3 * s); mag[s] = C.mag[k]; }
+  const star = [], quads = [], codes = [], seen = new Int32Array(1 << 21), mask = seen.length - 1;     // quad number + 1
+  const isNew = v => {
+    let h = 0;
+    for (let i = 0; i < 4; i++) h = (Math.imul(h, 92821) + v[i]) | 0;
+    for (h = (h ^ (h >>> 13)) & mask; seen[h]; h = (h + 1) & mask) {
+      const o = 4 * (seen[h] - 1), q = quads.slice(o, o + 4).sort((a, b) => a - b);
+      if (q[0] === v[0] && q[1] === v[1] && q[2] === v[2] && q[3] === v[3]) return false;
+    }
+    seen[h] = quads.length / 4 + 1;
+    return true;
+  };
+  for (const R of IX_R) {
+    const sMin = 2 * Math.sin(R / 4 * D2R / 2), rMax = 2 * Math.sin(R * D2R / 2);
+    const cells = vecGrid(xyz, [], 2 * sMin), lvl = [];
+    for (let s = 0; s < n; s++) {                               // brightest first: keep if nothing kept nearby
+      const x = xyz[3 * s], y = xyz[3 * s + 1], z = xyz[3 * s + 2];
+      if (nearest(cells, xyz, x, y, z, sMin) >= 0) continue;
+      const k = cells.key(Math.floor((x + 1) / cells.size), Math.floor((y + 1) / cells.size), Math.floor((z + 1) / cells.size));
+      let c = cells.cells.get(k); if (!c) cells.cells.set(k, c = []); c.push(s); lvl.push(s);
+    }
+    const g = vecGrid(xyz, lvl, rMax);
+    for (const a of lvl) {
+      const x = xyz[3 * a], y = xyz[3 * a + 1], z = xyz[3 * a + 2], nb = [];
+      const i0 = Math.floor((x + 1) / g.size), j0 = Math.floor((y + 1) / g.size), k0 = Math.floor((z + 1) / g.size);
+      for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) for (let k = -1; k <= 1; k++) {
+        const L = g.cells.get(g.key(i0 + i, j0 + j, k0 + k)); if (!L) continue;
+        for (const s of L) if (s !== a && (xyz[3 * s] - x) ** 2 + (xyz[3 * s + 1] - y) ** 2 + (xyz[3 * s + 2] - z) ** 2 < rMax * rMax) nb.push(s);
+      }
+      nb.sort((p, q) => p - q);                                 // index order = brightness order
+      const m = Math.min(IX_NB, nb.length);
+      for (let b = 0; b < m; b++) for (let c = b + 1; c < m; c++) for (let d = c + 1; d < m; d++) {
+        const v = [a, nb[b], nb[c], nb[d]].sort((p, q) => p - q);
+        if (!isNew(v)) continue;
+        quadCode(xyz, v[0], v[1], v[2], v[3]);
+        for (let i = 0; i < 4; i++) quads.push(v[QO[i]]);
+        for (let i = 0; i < 5; i++) codes.push(QR[i]);
+      }
+    }
+    star.push(lvl.length);
+  }
+  // counting sort into buckets
+  const nq = quads.length / 4, start = new Int32Array(IX_BUCKETS + 1), of = new Int32Array(nq);
+  for (let q = 0; q < nq; q++) {
+    const b = i => Math.floor(codes[5 * q + i] / IX_BIN);
+    of[q] = bucketOf(b(0), b(1), b(2), b(3), b(4)); start[of[q] + 1]++;
+  }
+  for (let i = 0; i < IX_BUCKETS; i++) start[i + 1] += start[i];
+  const fill = start.slice(0, IX_BUCKETS), Q = new Int32Array(4 * nq), K = new Uint16Array(5 * nq);
+  for (let q = 0; q < nq; q++) {
+    const p = fill[of[q]]++;
+    for (let i = 0; i < 4; i++) Q[4 * p + i] = quads[4 * q + i];
+    for (let i = 0; i < 5; i++) K[5 * p + i] = Math.round(codes[5 * q + i] * 65535);
+  }
+  // check grids and their mean density per solid angle in 20-degree-sized cells (for the chance level)
+  const vf = VF_MAG.map(lim => {
+    const list = []; for (let s = 0; s < n && mag[s] < lim; s++) list.push(s);
+    const dens = vecGrid(xyz, list, 0.35);
+    return {lim, g: vecGrid(xyz, list, 0.07), dens, all: list.length / (4 * Math.PI)};
+  });
+  IX = {cat: C, xyz, mag, bright, start, Q, K, nq, vf, levelStars: star, buildMs: performance.now() - t0,
+    bytes: Q.byteLength + K.byteLength + start.byteLength + xyz.byteLength};
+  return IX;
+}
+
+function freeIndex() { IX = null; }      // ~16 MB; rebuilt when next needed
+
+// local star density (per steradian): the cube cell the direction falls in, cut by the sphere (area ~ side^2)
+function densAt(v, x, y, z) {
+  const g = v.dens, s = g.size;
+  let n = 0;
+  for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) {
+    const L = g.cells.get(g.key(Math.floor((x + 1) / s) + a, Math.floor((y + 1) / s) + b, Math.floor((z + 1) / s) + c));
+    if (L) n += L.length;
+  }
+  return Math.max(0.5 * v.all, n / (9 * s * s * 1.2));          // a 3x3x3 block cuts about 11 side^2 of the sphere
+}
+
+// log10 of the binomial tail P(X >= k), n trials of probability p
+function logTail(n, k, p) {
+  if (k <= n * p) return 0;
+  let lt = 0;
+  for (let i = 0; i < k; i++) lt += Math.log((n - i) / (k - i));
+  lt += k * Math.log(p) + (n - k) * Math.log(1 - p);
+  let sum = 1, term = 1;
+  for (let i = k; i < n; i++) { term *= (n - i) / (i + 1) * p / (1 - p); sum += term; if (term < 1e-6) break; }
+  return (lt + Math.log(sum)) / Math.LN10;
+}
+
+// rotation R (row-major, camera -> sky) that best maps the rays onto the star vectors (Davenport's q method)
+function wahba(rays, sky) {
+  const B = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < rays.length; i++) for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) B[3 * a + b] += sky[i][a] * rays[i][b];
+  const tr = B[0] + B[4] + B[8], z = [B[7] - B[5], B[2] - B[6], B[3] - B[1]];
+  let M = [[tr, z[0], z[1], z[2]], [z[0], 2 * B[0] - tr, B[1] + B[3], B[2] + B[6]], [z[1], B[1] + B[3], 2 * B[4] - tr, B[5] + B[7]], [z[2], B[2] + B[6], B[5] + B[7], 2 * B[8] - tr]];
+  const shift = rays.length + 0.1;
+  for (let i = 0; i < 4; i++) M[i][i] += shift;
+  for (let s = 0; s < 12; s++) {                                // repeated squaring: power iteration of order 4096
+    const N = M.map(r => [0, 1, 2, 3].map(j => r[0] * M[0][j] + r[1] * M[1][j] + r[2] * M[2][j] + r[3] * M[3][j]));
+    let m = 0; for (const r of N) for (const v of r) m = Math.max(m, Math.abs(v));
+    M = N.map(r => r.map(v => v / m));
+  }
+  let c = 0; for (let i = 1; i < 4; i++) if (M[i][i] > M[c][c]) c = i;
+  const L = Math.hypot(M[0][c], M[1][c], M[2][c], M[3][c]);
+  const w = M[0][c] / L, x = M[1][c] / L, y = M[2][c] / L, u = M[3][c] / L;
+  return [1 - 2 * (y * y + u * u), 2 * (x * y - w * u), 2 * (x * u + w * y), 2 * (x * y + w * u), 1 - 2 * (x * x + u * u), 2 * (y * u - w * x),
+    2 * (x * u - w * y), 2 * (y * u + w * x), 1 - 2 * (x * x + y * y)];
+}
+
+// camera model: pixel offset (dx, dy) from the centre -> unit ray. par = x flipped (mirrored picture)
+function rayOf(dx, dy, f, k, par) {
+  const x = par * dx / f, y = dy / f, s = 1 + k * Math.min(x * x + y * y, 3), l = Math.hypot(x * s, y * s, 1);
+  return [x * s / l, y * s / l, 1 / l];
+}
+const rot = (R, v) => [R[0] * v[0] + R[1] * v[1] + R[2] * v[2], R[3] * v[0] + R[4] * v[1] + R[5] * v[2], R[6] * v[0] + R[7] * v[1] + R[8] * v[2]];
+
+// focal length (px) and rotation from four correspondences, or null if the shapes do not agree
+function fitQuad(pts, sky, par) {
+  const chords = f => { const r = pts.map(p => rayOf(p[0], p[1], f, 0, par)); return PAIRS.map(([i, j]) => Math.hypot(r[i][0] - r[j][0], r[i][1] - r[j][1], r[i][2] - r[j][2])); };
+  const want = PAIRS.map(([i, j]) => Math.hypot(sky[i][0] - sky[j][0], sky[i][1] - sky[j][1], sky[i][2] - sky[j][2]));
+  const sw = want.reduce((a, b) => a + b, 0);
+  let pix = 0; for (const [i, j] of PAIRS) pix += Math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]);
+  let f = pix / sw, d;
+  for (let it = 0; it < 8; it++) { d = chords(f); const k = d.reduce((a, b) => a + b, 0) / sw; f *= k; if (Math.abs(k - 1) < 1e-4) break; }
+  if (!(f > 0)) return null;
+  d = chords(f);
+  const big = Math.max(...want);
+  for (let e = 0; e < 6; e++) if (Math.abs(d[e] - want[e]) > 0.025 * big) return null;
+  const rays = pts.map(p => rayOf(p[0], p[1], f, 0, par));
+  const R = wahba(rays, sky);
+  for (let i = 0; i < 4; i++) { const w = rot(R, rays[i]); if (Math.hypot(w[0] - sky[i][0], w[1] - sky[i][1], w[2] - sky[i][2]) > 0.02 * big) return null; }
+  return {f, R, par, k: 0};
+}
+
+// how many of the check stars land on a catalogue star, against chance
+function checkHit(ctx, m, used) {
+  const {check, ix, diag} = ctx, tol = 0.006 * diag / m.f;
+  // depth: about twice as many catalogue stars as detections in the checked region
+  const omega = 2 * Math.PI * (1 - Math.cos(Math.atan(ctx.rCheck / m.f)));
+  let v = ix.vf[0];
+  for (const t of ix.vf) { v = t; if (t.all * omega > 1.5 * check.length) break; }
+  const tl = Math.min(tol, v.g.size / 2);
+  let n = 0, k = 0, ps = 0;
+  const pairs = [];
+  for (const s of check) {
+    if (used.includes(s.i)) continue;
+    const w = rot(m.R, rayOf(s.x, s.y, m.f, m.k, m.par));
+    const hit = nearest(v.g, ix.xyz, w[0], w[1], w[2], tl);
+    n++; ps += Math.min(0.6, densAt(v, w[0], w[1], w[2]) * Math.PI * tl * tl);
+    if (hit >= 0) { k++; pairs.push([s.i, hit]); }
+    if (n === 14 && k < 2) return null;
+  }
+  if (n < 8) return null;
+  return {k, n, logP: logTail(n, k, Math.max(0.005, ps / n)), pairs};
+}
+
+// Gauss-Newton on rotation, focal length and one radial term; pairs [dx, dy, skyVector]
+function fitCamera(m, pairs) {
+  for (let it = 0; it < 6; it++) {
+    const res = q => {
+      const [a, b, c] = q, R = m.R;
+      // small rotation about the camera axes
+      const R2 = [R[0] + R[1] * c - R[2] * b, R[1] - R[0] * c + R[2] * a, R[2] + R[0] * b - R[1] * a, R[3] + R[4] * c - R[5] * b, R[4] - R[3] * c + R[5] * a, R[5] + R[3] * b - R[4] * a,
+        R[6] + R[7] * c - R[8] * b, R[7] - R[6] * c + R[8] * a, R[8] + R[6] * b - R[7] * a];
+      const f = m.f * Math.exp(q[3]), k = m.k + q[4], out = [];
+      for (const p of pairs) { const w = rot(R2, rayOf(p[0], p[1], f, k, m.par)); out.push(w[0] - p[2][0], w[1] - p[2][1], w[2] - p[2][2]); }
+      return {out, R2, f, k};
+    };
+    const np = pairs.length >= 8 ? 5 : 4;
+    const r0 = res([0, 0, 0, 0, 0]).out, J = [];
+    for (let p = 0; p < np; p++) { const q = [0, 0, 0, 0, 0]; q[p] = 1e-5; const r1 = res(q).out; J.push(r1.map((v, i) => (v - r0[i]) / 1e-5)); }
+    const rows = r0.map((_, i) => J.map(col => col[i]));
+    const d = lsq(rows, [r0.map(v => -v)])[0], q = [0, 0, 0, 0, 0];
+    for (let p = 0; p < np; p++) q[p] = d[p] || 0;
+    if (!q.every(v => Math.abs(v) < 0.5)) return false;
+    const r = res(q);
+    // re-orthonormalise the rotation
+    const x = [r.R2[0], r.R2[3], r.R2[6]], y = [r.R2[1], r.R2[4], r.R2[7]];
+    const lx = Math.hypot(...x); for (let i = 0; i < 3; i++) x[i] /= lx;
+    const dot = x[0] * y[0] + x[1] * y[1] + x[2] * y[2]; for (let i = 0; i < 3; i++) y[i] -= dot * x[i];
+    const ly = Math.hypot(...y); for (let i = 0; i < 3; i++) y[i] /= ly;
+    const z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    m.R = [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]];
+    m.f = r.f; m.k = Math.max(-0.2, Math.min(0.3, r.k));
+  }
+  return true;
+}
+
+// a promising hit: grow the match outward, then hand over to the full-frame lens fit
+function confirmHit(ctx, m, seed) {
+  const {det, ix, W, H, diag} = ctx, cx = W / 2, cy = H / 2, C = ix.cat;
+  const axis = rot(m.R, [0, 0, 1]);
+  const ra = (Math.atan2(axis[1], axis[0]) * R2D + 360) % 360, de = Math.asin(Math.max(-1, Math.min(1, axis[2]))) * R2D;
+  const near = coneStars(ra, de, Math.min(80, Math.atan(0.5 * diag / m.f) * R2D * 1.1), 2500), vec = new Float64Array(3 * near.length);
+  near.forEach((k, i) => vec.set(unitVec(C.ra[k], C.de[k]), 3 * i));
+  const grid = vecGrid(vec, near.map((_, i) => i), 0.07);
+  let pairs = seed.map(([i, s]) => [det.stars[i].x - cx, det.stars[i].y - cy, [ix.xyz[3 * s], ix.xyz[3 * s + 1], ix.xyz[3 * s + 2]], ix.bright[s]]);
+  if (!fitCamera(m, pairs)) return null;
+  for (const [frac, tolF] of [[0.2, 0.007], [0.27, 0.006], [0.34, 0.006], [0.42, 0.005], [0.51, 0.005], [0.51, 0.004]]) {
+    const tol = Math.min(0.034, tolF * diag / m.f), used = new Set(), next = [];
+    for (const s of det.stars) {
+      const dx = s.x - cx, dy = s.y - cy;
+      if (Math.hypot(dx, dy) > frac * diag) continue;
+      const w = rot(m.R, rayOf(dx, dy, m.f, m.k, m.par)), hit = nearest(grid, vec, w[0], w[1], w[2], tol);
+      if (hit >= 0 && !used.has(hit)) { used.add(hit); next.push([dx, dy, [vec[3 * hit], vec[3 * hit + 1], vec[3 * hit + 2]], near[hit]]); }
+    }
+    if (next.length < 8) return null;
+    pairs = next;
+    if (!fitCamera(m, pairs)) return null;
+  }
+  if (ctx.debug) ctx.debug.push(['grown', pairs.length, m.f, m.k]);
+  if (pairs.length < 14) return null;
+  // seed for the existing lens fit, in the coordinates of each trial lens
+  const scale = AS / m.f, px = pairs.map(p => [p[0] + cx, p[1] + cy, C.ra[p[3]], C.de[p[3]]]);
+  const value = r => r ? r.nMatch / (1 + r.rmsPx * r.rmsPx) : 0;
+  let best = null;
+  const k0 = Math.round(m.k * 50) / 50;
+  for (const k of [k0, k0 - 0.04, k0 + 0.04]) {
+    const name = 'k' + k.toFixed(2);
+    if (!LENS[name]) LENS[name] = radialLens(k);
+    const L = LENS[name];
+    const U = det.stars.map(s => { const p = radialMap(L.u, s.x, s.y, cx, cy, m.f); return {x: p[0], y: p[1], f: s.f}; });
+    const sd = px.map(p => { const q = radialMap(L.u, p[0], p[1], cx, cy, m.f); return [q[0], q[1], p[2], p[3]]; });
+    let r = growWhole(det.stars, U, W, H, sd, scale, m.f, name);
+    if (r) r = growWhole(det.stars, U, W, H, r.pairs.map(p => { const q = radialMap(L.u, p[0], p[1], cx, cy, m.f); return [q[0], q[1], p[2], p[3]]; }), scale, m.f, name) || r;
+    if (r) r.back = (x, y) => radialMap(L.d, x, y, cx, cy, m.f);
+    if (value(r) > value(best)) best = r;
+    if (best && best.rmsPx < 0.6) break;
+  }
+  // still loose: the lens term is off, try the whole range from the matches so far (as solveWindow does)
+  if (best && best.rmsPx > 0.7 && best.rmsPx < 1.5) {
+    const from = best.pairs;
+    for (const k of [-0.1, -0.06, -0.03, 0, 0.03, 0.07, 0.11, 0.15, 0.2]) {
+      const name = 'k' + k.toFixed(2);
+      if (!LENS[name]) LENS[name] = radialLens(k);
+      const L = LENS[name], map = (x, y) => radialMap(L.u, x, y, cx, cy, m.f);
+      const U = det.stars.map(s => { const p = map(s.x, s.y); return {x: p[0], y: p[1], f: s.f}; });
+      let r = growWhole(det.stars, U, W, H, from.map(p => { const q = best.back(p[0], p[1]), v = map(q[0], q[1]); return [v[0], v[1], p[2], p[3]]; }), scale, m.f, name);
+      if (r) { r.back = (x, y) => radialMap(L.d, x, y, cx, cy, m.f); if (value(r) > value(best)) best = r; }
+    }
+  }
+  if (ctx.debug) ctx.debug.push(['whole', best && best.nMatch, best && best.rmsPx, best && best.chance]);
+  // random matches within the 3 px tolerance average about 2 px rms
+  // a looser fit (trails, strong distortion) is believed only with many times the chance number of matches and a fifth of
+  // all detections matched; it may be accurate near the centre only (sol.loose)
+  if (!best || !(best.rmsPx <= 1.3 && best.nMatch >= Math.max(24, 5 * best.chance) || best.rmsPx <= 1.8 && best.nMatch >= Math.max(60, 14 * best.chance, 0.2 * det.stars.length))) return null;
+  best.loose = best.rmsPx > 1;
+  best.mirrored = m.par < 0;
+  return best;
+}
+
+/* det: detections of the picture. opts: progress, maxMs, focalPx (only a first guess of the projection), debug */
+async function solveWide(det, W, H, opts) {
+  opts = opts || {};
+  await ensureCat();
+  const tick = opts.progress || (async () => {}), t0 = performance.now(), budget = opts.maxMs || 15000;
+  if (det.stars.length < 20) throw new Error('too few stars for the wide-field index');
+  // the build blocks for a second or two: let the message show first
+  if (!(IX && IX.cat === CAT) && await tick('Preparing the all-sky star index…') === 'cancel') throw new Error('cancelled');
+  const ix = buildIndex();
+  const cx = W / 2, cy = H / 2, diag = Math.hypot(W, H);
+  const all = det.stars.map((s, i) => ({i, x: s.x - cx, y: s.y - cy, X: s.x, Y: s.y}));
+  // pieces of one bloated or trailed star: keep the brightest
+  const merged = [];
+  for (const s of all) { if (merged.every(q => Math.hypot(q.x - s.x, q.y - s.y) > 0.006 * diag)) merged.push(s); if (merged.length >= 250) break; }
+  // regions to take patterns from: the centre (least distortion), then where the sky is
+  const centres = [[cx, cy, 0.22], [cx, cy, 0.36]];
+  for (const w of skyWindows(det.stars, W, H)) if (centres.every(c => Math.hypot(c[0] - w.ox, c[1] - w.oy) > 0.18 * diag) && centres.length < 6) centres.push([w.ox, w.oy, 0.22]);
+  const pools = centres.map(([x, y, r]) => merged.filter(s => Math.hypot(s.X - x, s.Y - y) < r * diag).slice(0, 22)).filter(p => p.length >= 4);
+  const rCheck = 0.34 * diag;
+  let check = merged.filter(s => Math.hypot(s.x, s.y) < rCheck).slice(0, 50);
+  if (check.length < 20) check = merged.slice(0, 50);
+  const ctx = {det, ix, W, H, diag, check, rCheck, debug: opts.debug};
+  // projections tried for the pattern shapes (diagonal field, deg); the stated focal length only comes first
+  const fovs = [30, 65, 90, 105];
+  const fList = fovs.map(v => diag / 2 / Math.tan(v * D2R / 2));
+  if (opts.focalPx && opts.focalPx > fList[fList.length - 1] * 0.8 && fList.every(f => Math.abs(Math.log(f / opts.focalPx)) > 0.12)) fList.unshift(opts.focalPx);
+  const vecs = fList.map(f => { const v = new Float64Array(3 * all.length); for (const s of merged) v.set(rayOf(s.x, s.y, f, 0, 1), 3 * s.i); return v; });
+  const {start, Q, K, xyz} = ix, tol = IX_TOL * 65535, lo = new Int32Array(5), hi = new Int32Array(5), code = new Float64Array(5);
+  const fMin = diag / 2 / Math.tan(65 * D2R), fMax = diag / 2 / Math.tan(5 * D2R);
+  let nQuads = 0, nHits = 0, nConfirm = 0, last = t0;
+  const tried = [];
+  // a loose fit may be a partly wrong one: look on for a few seconds for a tighter one before settling for it
+  const value = s => s.nMatch / (0.2 + s.rmsPx * s.rmsPx);
+  let held = null, heldAt = 0;
+  for (let m = 3; m < 22; m++) {
+    for (let fi = 0; fi < fList.length; fi++) for (const pool of pools) {
+      if (m >= pool.length) continue;
+      const P = vecs[fi], d = pool[m].i;
+      for (let a = 0; a < m; a++) for (let b = a + 1; b < m; b++) for (let c = b + 1; c < m; c++) {
+        const ids = [pool[a].i, pool[b].i, pool[c].i, d];
+        const L = quadCode(P, ids[0], ids[1], ids[2], d);
+        if (L * fList[fi] < 0.04 * diag) continue;
+        nQuads++;
+        const ord = [ids[QO[0]], ids[QO[1]], ids[QO[2]], ids[QO[3]]];
+        for (let i = 0; i < 5; i++) { code[i] = QR[i] * 65535; lo[i] = Math.floor((QR[i] - IX_TOL) / IX_BIN); hi[i] = Math.floor((QR[i] + IX_TOL) / IX_BIN); }
+        for (let i0 = lo[0]; i0 <= hi[0]; i0++) for (let i1 = lo[1]; i1 <= hi[1]; i1++) for (let i2 = lo[2]; i2 <= hi[2]; i2++) for (let i3 = lo[3]; i3 <= hi[3]; i3++) for (let i4 = lo[4]; i4 <= hi[4]; i4++) {
+          const bk = bucketOf(i0, i1, i2, i3, i4);
+          for (let q = start[bk], e = start[bk + 1]; q < e; q++) {
+            const o = 5 * q;
+            if (Math.abs(K[o] - code[0]) > tol || Math.abs(K[o + 1] - code[1]) > tol || Math.abs(K[o + 2] - code[2]) > tol || Math.abs(K[o + 3] - code[3]) > tol || Math.abs(K[o + 4] - code[4]) > tol) continue;
+            const pts = ord.map(i => [det.stars[i].x - cx, det.stars[i].y - cy]);
+            const st = [Q[4 * q], Q[4 * q + 1], Q[4 * q + 2], Q[4 * q + 3]], sky = st.map(s => [xyz[3 * s], xyz[3 * s + 1], xyz[3 * s + 2]]);
+            // handedness of a triangle of the pattern tells a mirrored picture
+            const t = (p, q2, r) => (q2[0] - p[0]) * (r[1] - p[1]) - (q2[1] - p[1]) * (r[0] - p[0]);
+            const u = [0, 1, 2].map(i => sky[1][i] - sky[0][i]), v = [0, 1, 2].map(i => sky[2][i] - sky[0][i]);
+            const tri = (u[1] * v[2] - u[2] * v[1]) * sky[0][0] + (u[2] * v[0] - u[0] * v[2]) * sky[0][1] + (u[0] * v[1] - u[1] * v[0]) * sky[0][2];
+            const par = t(pts[0], pts[1], pts[2]) * tri > 0 ? 1 : -1;
+            const mod = fitQuad(pts, sky, par);
+            if (!mod || mod.f < fMin || mod.f > fMax) continue;
+            nHits++;
+            const chk = checkHit(ctx, mod, ord);
+            if (!chk || chk.k < 5 || chk.logP > -3.5) continue;
+            // the same wrong or failed pointing again
+            const axis = rot(mod.R, [0, 0, 1]);
+            if (tried.some(p => Math.hypot(axis[0] - p[0], axis[1] - p[1], axis[2] - p[2]) < 0.01 && Math.abs(Math.log(mod.f / p[3])) < 0.03 && p[4] >= chk.k)) continue;
+            tried.push([axis[0], axis[1], axis[2], mod.f, chk.k]);
+            nConfirm++;
+            const seed = ord.map((i, j) => [i, st[j]]).concat(chk.pairs);
+            if (performance.now() - last > 150) { if (await tick('Matching star patterns: ' + nQuads + ' tried') === 'cancel') throw new Error('cancelled'); last = performance.now(); }
+            const sol = confirmHit(ctx, mod, seed);
+            if (sol) {
+              sol.ms = performance.now() - t0; sol.stats = {nQuads, nHits, nConfirm, logP: chk.logP};
+              if (!sol.loose) return sol;
+              if (!held) heldAt = performance.now();
+              if (!held || value(sol) > value(held)) held = sol;
+              tried.pop();
+            }
+          }
+        }
+      }
+      const now = performance.now();
+      if (held && (now - heldAt > 7000 || now - t0 > budget)) return held;
+      if (now - t0 > budget) throw new Error('no wide-field match in time (' + nQuads + ' patterns, ' + nConfirm + ' checked)');
+      if (now - last > 80) { last = now; if (await tick('Matching star patterns: ' + nQuads + ' tried') === 'cancel') throw new Error('cancelled'); }
+    }
+  }
+  if (held) return held;
+  throw new Error('no wide-field match (' + nQuads + ' patterns, ' + nHits + ' hits, ' + nConfirm + ' checked)');
 }
 
 /* precession (IAU 1976): J2000 <-> equinox of date; t = years since 2000.0 */
@@ -1459,7 +2330,7 @@ function poleOfDate(t, south) {            // celestial pole of date, in J2000 c
   return south ? [((180 - ze) % 360 + 360) % 360, -(90 - th)] : [((-ze) % 360 + 360) % 360, 90 - th];
 }
 
-(typeof window !== 'undefined' ? window : self).PSolver = {findExif, decodeRaw, superpixel, pixelPitch, decodeBitmap, ljpegDecode, makeQuads, simFromTwo, simFit, lsq, terms, select, median, orient, precessToDate, poleOfDate, readTiff, exifInfo, decodeFile, decodeARW, detectStars, loadCatalogue, ensureCat, setCatLoader, coneStars, solve,
+(typeof window !== 'undefined' ? window : self).PSolver = {findExif, decodeRaw, superpixel, pixelPitch, decodeBitmap, ljpegDecode, makeQuads, simFromTwo, simFit, lsq, terms, select, median, orient, precessToDate, poleOfDate, readTiff, exifInfo, decodeFile, decodeARW, detectStars, loadCatalogue, ensureCat, setCatLoader, coneStars, solve, solveAuto, solveWide, buildIndex, freeIndex, assessSolution,
   tanProj, tanInv, sep, bearing, offsetPoint, get CAT() { return CAT; }, PITCH};
 })();
 
@@ -2804,8 +3675,18 @@ async function decodeFile(buf, name, progress) {
   const eo = findExif(u8);
   if (eo >= 0) { try { T = readTiff(buf, eo); info = exifInfo(T); } catch (e) { /* no EXIF */ } }
   const r = await decodeBitmap(new Blob([u8]));
-  const pitch = pixelPitch(info, T, r.full.w, r.full.h);
-  return {img: r.img, rgb: r.rgb, W: r.W, H: r.H, info, pixelUm: pitch ? pitch * r.full.w / r.W : null, bin: r.full.w / r.W, source: 'image', fullW: r.full.w};
+  // a resized export keeps the camera tags: the 35 mm equivalent still gives the scale, a camera pixel table does not
+  const pitch = info.focal && info.focal35 ? 43267 * (info.focal / info.focal35) / Math.hypot(r.full.w, r.full.h) : pixelPitch(info, T, r.full.w, r.full.h);
+  // without a 35 mm value the picture may have been resized and the camera tags then give the wrong scale. If they imply
+  // a picture narrower than a 1-inch sensor, an APS-C width is the likelier reading. Keep the others to try as well
+  let um = pitch, alts = [];
+  if (info.focal && !info.focal35) {
+    const long = Math.max(r.full.w, r.full.h);
+    um = pitch && pitch * long >= 12800 ? pitch : 23500 / long;
+    for (const v of [pitch, 23500 / long, 36000 / long]) if (v && [um, ...alts].every(u => Math.abs(Math.log(v / u)) > 0.04)) alts.push(v);
+  }
+  const k = r.full.w / r.W;
+  return {img: r.img, rgb: r.rgb, W: r.W, H: r.H, info, pixelUm: um ? um * k : null, altPixelUm: alts.map(v => v * k), bin: k, source: 'image', fullW: r.full.w};
 }
 
 /* ---------------- star detection ---------------- */
@@ -2908,8 +3789,32 @@ function detectStars(img, W, H, maxStars) {
     for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) { const L = cells.get((gx + a) + ',' + (gy + b)); if (L) for (const i of L) { const o = top[i]; if (o !== c && Math.hypot(o.x - c.x, o.y - c.y) < R) n++; } }
     return n < 5;
   });
-  const stars = keep.concat(cand.slice(2000));
+  const stars = skyOnly(keep.concat(cand.slice(2000)), img, W, H);
   return {stars: stars.slice(0, maxStars), sigma: sig, nAll: stars.length};
+}
+
+// drop detections on foreground. A star sits on smooth sky: the eight sectors of a ring around it have almost the
+// same level. On trees, roofs, snow, fences and their silhouettes they differ widely, also relative to the "star".
+function skyOnly(list, img, W, H) {
+  const R0 = 9, R1 = 14, ring = Array.from({length: 8}, () => []);
+  for (let dy = -R1; dy <= R1; dy++) for (let dx = -R1; dx <= R1; dx++) {
+    const d = Math.hypot(dx, dy);
+    if (d >= R0 && d <= R1 && ((dx + dy) & 1) === 0) ring[Math.min(7, Math.floor((Math.atan2(dy, dx) + Math.PI) / (Math.PI / 4)))].push(dy * W + dx);
+  }
+  const info = list.map(st => {
+    const x = Math.min(W - 1 - R1, Math.max(R1, Math.round(st.x))), y = Math.min(H - 1 - R1, Math.max(R1, Math.round(st.y))), i = y * W + x;
+    const m = ring.map(off => { const v = Float32Array.from(off, o => img[i + o]); v.sort(); return v[v.length >> 1]; }).sort((p, q) => p - q);
+    let peak = -Infinity;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) peak = Math.max(peak, img[i + dy * W + dx]);
+    return {spread: m[6] - m[1], peak: Math.max(1e-6, peak - (m[3] + m[4]) / 2)};
+  });
+  const sp = info.map(q => q.spread).sort((p, q) => p - q), ref = sp.length ? sp[Math.floor(0.3 * sp.length)] : 0;
+  const rough = info.map(q => q.spread > 3 * ref && q.spread > 0.3 * q.peak);
+  // in a region where most detections are rough, the rest are foreground too
+  const C = Math.max(48, Math.round(Math.max(W, H) / 24)), cells = new Map();
+  list.forEach((st, i) => { const k = Math.floor(st.x / C) + ',' + Math.floor(st.y / C), c = cells.get(k) || [0, 0]; c[0]++; if (rough[i]) c[1]++; cells.set(k, c); });
+  const out = list.filter((st, i) => { const c = cells.get(Math.floor(st.x / C) + ',' + Math.floor(st.y / C)); return !rough[i] && !(c[0] >= 4 && c[1] > 0.6 * c[0]); });
+  return out.length >= 30 ? out : list;                    // never leave too little to work with
 }
 
 /* ---------------- catalogue ---------------- */
@@ -3024,24 +3929,59 @@ function offsetPoint(ra0, de0, rho, theta) {   // point at distance rho (deg), b
 /* ---------------- quads ---------------- */
 function makeQuads(xs, ys) {
   const n = xs.length, quads = [], seen = new Set();
+  if (n < 4) return quads;
+  const d = new Array(6);
   for (let i = 0; i < n; i++) {
-    const nn = [];
-    for (let j = 0; j < n; j++) if (j !== i) nn.push([(xs[j] - xs[i]) ** 2 + (ys[j] - ys[i]) ** 2, j]);
-    if (nn.length < 3) continue;
-    nn.sort((a, b) => a[0] - b[0]);
-    const q = [i, nn[0][1], nn[1][1], nn[2][1]].sort((a, b) => a - b);
-    const key = q.join(',');
+    let j1 = -1, j2 = -1, j3 = -1, d1 = Infinity, d2 = Infinity, d3 = Infinity;
+    const xi = xs[i], yi = ys[i];
+    for (let j = 0; j < n; j++) {
+      const dx = xs[j] - xi, dy = ys[j] - yi, r = dx * dx + dy * dy;
+      if (r >= d3 || j === i) continue;
+      if (r < d1) { d3 = d2; j3 = j2; d2 = d1; j2 = j1; d1 = r; j1 = j; }
+      else if (r < d2) { d3 = d2; j3 = j2; d2 = r; j2 = j; }
+      else { d3 = r; j3 = j; }
+    }
+    if (j3 < 0) continue;
+    let a = i, b = j1, c = j2, e = j3, t;                    // sort the four indices
+    if (a > b) { t = a; a = b; b = t; } if (c > e) { t = c; c = e; e = t; }
+    if (a > c) { t = a; a = c; c = t; } if (b > e) { t = b; b = e; e = t; } if (b > c) { t = b; b = c; c = t; }
+    const key = ((a * 1024 + b) * 1024 + c) * 1024 + e;
     if (seen.has(key)) continue;
     seen.add(key);
-    const d = [];
-    for (let a = 0; a < 4; a++) for (let b = a + 1; b < 4; b++) d.push(Math.hypot(xs[q[a]] - xs[q[b]], ys[q[a]] - ys[q[b]]));
-    d.sort((a, b) => b - a);
-    if (d[0] <= 0) continue;
-    quads.push({L: d[0], r: [d[1] / d[0], d[2] / d[0], d[3] / d[0], d[4] / d[0], d[5] / d[0]],
-      x: (xs[q[0]] + xs[q[1]] + xs[q[2]] + xs[q[3]]) / 4, y: (ys[q[0]] + ys[q[1]] + ys[q[2]] + ys[q[3]]) / 4});
+    const ax = xs[a], ay = ys[a], bx = xs[b], by = ys[b], cx = xs[c], cy = ys[c], ex = xs[e], ey = ys[e];
+    d[0] = Math.sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by)); d[1] = Math.sqrt((ax - cx) * (ax - cx) + (ay - cy) * (ay - cy));
+    d[2] = Math.sqrt((ax - ex) * (ax - ex) + (ay - ey) * (ay - ey)); d[3] = Math.sqrt((bx - cx) * (bx - cx) + (by - cy) * (by - cy));
+    d[4] = Math.sqrt((bx - ex) * (bx - ex) + (by - ey) * (by - ey)); d[5] = Math.sqrt((cx - ex) * (cx - ex) + (cy - ey) * (cy - ey));
+    for (let p = 1; p < 6; p++) { const v = d[p]; let q = p - 1; while (q >= 0 && d[q] < v) { d[q + 1] = d[q]; q--; } d[q + 1] = v; }
+    const L = d[0];
+    if (L <= 0) continue;
+    quads.push({L, r: [d[1] / L, d[2] / L, d[3] / L, d[4] / L, d[5] / L], x: (ax + bx + cx + ex) / 4, y: (ay + by + cy + ey) / 4});
   }
   quads.sort((a, b) => a.r[0] - b.r[0]);
   return quads;
+}
+
+function makeQuadsDeep(xs, ys) {
+  const n = xs.length, out = [], seen = new Set();
+  for (let i = 0; i < n; i++) {
+    const nn = [];
+    for (let j = 0; j < n; j++) if (j !== i) nn.push([(xs[j] - xs[i]) ** 2 + (ys[j] - ys[i]) ** 2, j]);
+    nn.sort((a, b) => a[0] - b[0]);
+    const m = Math.min(5, nn.length);
+    for (let a = 0; a < m; a++) for (let b = a + 1; b < m; b++) for (let c = b + 1; c < m; c++) {
+      const q = [i, nn[a][1], nn[b][1], nn[c][1]].sort((u, v) => u - v), key = q.join(',');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const d = [];
+      for (let u = 0; u < 4; u++) for (let v = u + 1; v < 4; v++) d.push(Math.hypot(xs[q[u]] - xs[q[v]], ys[q[u]] - ys[q[v]]));
+      d.sort((u, v) => v - u);
+      if (d[0] <= 0) continue;
+      out.push({L: d[0], r: [d[1] / d[0], d[2] / d[0], d[3] / d[0], d[4] / d[0], d[5] / d[0]],
+        x: (xs[q[0]] + xs[q[1]] + xs[q[2]] + xs[q[3]]) / 4, y: (ys[q[0]] + ys[q[1]] + ys[q[2]] + ys[q[3]]) / 4});
+    }
+  }
+  out.sort((a, b) => a.r[0] - b.r[0]);
+  return out;
 }
 
 // similarity (optionally mirrored) z_c = A * z_i + B (complex); pairs [[xi,yi,xc,yc],...]
@@ -3074,6 +4014,8 @@ function terms(u, v, order) {
   const t = [1, u, v];
   if (order >= 2) t.push(u * u, u * v, v * v);
   if (order >= 3) t.push(u * u * u, u * u * v, u * v * v, v * v * v);
+  if (order >= 4) t.push(u * u * u * u, u * u * u * v, u * u * v * v, u * v * v * v, v * v * v * v);
+  if (order >= 5) t.push(u * u * u * u * u, u * u * u * u * v, u * u * u * v * v, u * u * v * v * v, u * v * v * v * v, v * v * v * v * v);
   return t;
 }
 function lsq(rows, ys) {   // normal equations, small systems
@@ -3175,6 +4117,7 @@ function matchStars(stars, wcs, catIdx, tolPx, radial) {
 }
 
 /* ---------------- solver ---------------- */
+const tileCache = new Map();
 async function solve(det, W, H, scaleNom, opts) {
   opts = opts || {};
   const tick = opts.progress || (async () => {});
@@ -3187,10 +4130,12 @@ async function solve(det, W, H, scaleNom, opts) {
   const NQ = Math.min(inC.length, opts.nq || Math.round(70 + 180 * Math.min(1, Math.max(0, (Rdeg0 - 3) / 9))));
   if (NQ < 10) throw new Error('too few stars near the centre of the frame');
   const sel = inC.slice(0, NQ);
-  const iq = makeQuads(sel.map(s => s.x - cx), sel.map(s => s.y - cy));
-  const Rdeg = Rpix * scaleNom / 3600;
+  const mq = opts.deep ? makeQuadsDeep : makeQuads;
+  const iq = mq(sel.map(s => s.x - cx), sel.map(s => s.y - cy));
+  const Rdeg = Math.atan(Rpix * scaleNom / AS) * R2D;       // true angle (differs on lenses wider than about 24 mm)
   const kLo = opts.kLo || 0.85, kHi = opts.kHi || 1.18, TOL = opts.tol || 0.012;
   const step = 0.6 * Rdeg;
+  const iqCache = new Map();
 
   let nTiles = 0, t0 = performance.now(), lastTick = t0;
   const hints = opts.hints || [];
@@ -3222,18 +4167,30 @@ async function solve(det, W, H, scaleNom, opts) {
   throw new Error('no match found (' + nTiles + ' sky areas checked). Check the focal length, or take a longer exposure.');
 
   function tryTile(ra0, de0) {
-    const idx = coneStars(ra0, de0, Rdeg, NQ);
-    if (idx.length < 8) return null;
-    const px = [], py = [];
-    const f = AS / scaleNom;
-    for (const k of idx) { const t = tanProj(CAT.ra[k], CAT.de[k], ra0, de0); px.push(t[0] * f); py.push(t[1] * f); }
-    const cq = makeQuads(px, py);
+    const key = ra0.toFixed(3) + ',' + de0.toFixed(3) + ',' + scaleNom.toFixed(3) + ',' + Rdeg.toFixed(3) + ',' + NQ + (opts.deep ? 'd' : '');
+    let tile = tileCache.get(key);
+    if (!tile) {
+      const idx = coneStars(ra0, de0, Rdeg, NQ), px = [], py = [], f = AS / scaleNom;
+      if (idx.length >= 8) for (const k of idx) { const t = tanProj(CAT.ra[k], CAT.de[k], ra0, de0); px.push(t[0] * f); py.push(t[1] * f); }
+      tile = {n: idx.length, cq: idx.length >= 8 ? mq(px, py) : null};
+      if (tileCache.size > 6000) tileCache.clear();
+      tileCache.set(key, tile);
+    }
+    if (tile.n < 8) return null;
+    const cq = tile.cq;
+    // sparse star list (long focal length): quads from the same number of image stars as the list has in this area
+    let q0 = iq;
+    if (tile.n < 0.8 * sel.length) {
+      const nk = Math.max(10, Math.round(tile.n / 5) * 5);
+      if (!iqCache.has(nk)) iqCache.set(nk, mq(sel.slice(0, nk).map(s => s.x - cx), sel.slice(0, nk).map(s => s.y - cy)));
+      q0 = iqCache.get(nk);
+    }
     const m = [];
     for (const q of cq) {
-      let lo = 0, hi = iq.length;
-      while (lo < hi) { const md = (lo + hi) >> 1; if (iq[md].r[0] < q.r[0] - TOL) lo = md + 1; else hi = md; }
-      for (let a = lo; a < iq.length && iq[a].r[0] <= q.r[0] + TOL; a++) {
-        const p = iq[a], k = q.L / p.L;
+      let lo = 0, hi = q0.length;
+      while (lo < hi) { const md = (lo + hi) >> 1; if (q0[md].r[0] < q.r[0] - TOL) lo = md + 1; else hi = md; }
+      for (let a = lo; a < q0.length && q0[a].r[0] <= q.r[0] + TOL; a++) {
+        const p = q0[a], k = q.L / p.L;
         if (k < kLo || k > kHi) continue;
         if (Math.abs(p.r[1] - q.r[1]) > TOL || Math.abs(p.r[2] - q.r[2]) > TOL || Math.abs(p.r[3] - q.r[3]) > TOL || Math.abs(p.r[4] - q.r[4]) > TOL) continue;
         m.push([p.x, p.y, q.x, q.y, k]);
@@ -3277,7 +4234,7 @@ async function solve(det, W, H, scaleNom, opts) {
   function refine(wcs, nVerify, chance, sim) {
     // grow outward from the centre, raising the polynomial order as the matched area grows
     let c = wcs.pix2sky(cx, cy);
-    const Rn = Math.hypot(W, H) / 2, diag = Rn * scaleNom / 3600;
+    const Rn = Math.hypot(W, H) / 2, diag = Math.atan(Rn * scaleNom / AS) * R2D;
     const maxOrder = 3;                                   // raw files carry the lens distortion at every focal length
     const catIdx = coneStars(c[0], c[1], diag * 1.15, Math.max(600, 4 * stars.length));
     const pxDeg = 3600 / scaleNom, stages = [];           // [radius px, order, tolerance px]
@@ -3299,6 +4256,27 @@ async function solve(det, W, H, scaleNom, opts) {
       wcs = fitWCS(W, H, pairs, c[0], c[1], order);
       c = wcs.pix2sky(cx, cy);
     }
+    // polish: match all stars again from this solution (wider tolerance first) and keep the best result; wide lenses
+    // may take a 4th / 5th order term when there are enough stars to hold it
+    const wideOrd = 2 * diag > 55 ? 5 : 2 * diag > 30 ? 4 : 3;
+    const within = (w, tol) => matchStars(stars, w, catIdx, tol, 0).pairs;
+    const score = w => { let v = 0; for (const p of within(w, 3)) v += 1 / (1 + p[4] * p[4]); return v; };
+    let bestW = wcs, bestS = score(wcs), bestPairs = pairs, work = wcs;
+    for (const tol of [8, 5, 4, 3, 2.5, 2, 2]) {
+      let m = within(work, tol);
+      if (m.length < 10) break;
+      const order = m.length >= 150 ? wideOrd : m.length >= 90 ? Math.min(wideOrd, 4) : m.length >= 40 ? 3 : m.length >= 20 ? 2 : 1;
+      let w2 = fitWCS(W, H, m, c[0], c[1], order);
+      const res = m.map(p => { const q = w2.sky2pix(p[2], p[3]); return q ? Math.hypot(q[0] - p[0], q[1] - p[1]) : 99; });
+      const med = res.slice().sort((a, b) => a - b)[res.length >> 1];
+      m = m.filter((p, i) => res[i] < Math.max(1, 3 * med));
+      if (m.length < 10) break;
+      work = fitWCS(W, H, m, c[0], c[1], order);
+      const v = score(work);
+      if (opts.debug) opts.debug.push(['polish', tol, order, m.length, v]);
+      if (v > bestS * 1.002) { bestS = v; bestW = work; bestPairs = m; c = work.pix2sky(cx, cy); }
+    }
+    wcs = bestW; pairs = bestPairs; c = wcs.pix2sky(cx, cy);
     // final check against chance: expected random coincidences for this many stars and catalogue entries
     const nProj = matchStars([], wcs, catIdx, 2, 0).nProj;
     const chanceAll = stars.length * nProj / (W * H) * Math.PI * 4;
@@ -3315,9 +4293,770 @@ async function solve(det, W, H, scaleNom, opts) {
     const px1 = wcs.sky2pix(...offsetPoint(c[0], c[1], 0.01, 0)), px2 = wcs.sky2pix(...offsetPoint(c[0], c[1], 0.01, 90));
     const nv = [px1[0] - cx, px1[1] - cy], ev = [px2[0] - cx, px2[1] - cy];
     const mirrored = (nv[0] * ev[1] - nv[1] * ev[0]) > 0;       // north->east clockwise on screen = mirrored
-    return {wcs, ra: c[0], de: c[1], scale, rot, mirrored, nMatch: pairs.length, rmsPx: rms, rmsArcsec: rms * scale,
+    return {pairs, wcs, ra: c[0], de: c[1], scale, rot, mirrored, nMatch: pairs.length, rmsPx: rms, rmsArcsec: rms * scale,
       fieldW: W * scale / 3600, fieldH: H * scale / 3600, kScale: scale / scaleNom, nVerify, chance};
   }
+}
+
+/* ---------------- solving photos with foreground, wide lenses or a doubtful focal length ---------------- */
+// lens models: image radius (in focal lengths) -> pinhole radius. k: r(1 + k r^2); 'fish': equidistant fisheye
+const LENS = {
+  none: {u: r => r, d: r => r},
+  barrel: {u: r => r * (1 + 0.07 * r * r)},
+  pin: {u: r => r * (1 - 0.05 * r * r)},
+  fish: {u: r => Math.tan(Math.min(r, 1.45)), d: r => Math.atan(r)}
+};
+function inverse(u) {                                            // invert by Newton
+  return ru => {
+    let r = ru;
+    for (let i = 0; i < 8; i++) { const f = u(r) - ru, g = (u(r + 1e-5) - u(r - 1e-5)) / 2e-5; if (!(g > 0.2)) break; r -= f / g; }
+    return r;
+  };
+}
+for (const k of ['barrel', 'pin']) LENS[k].d = inverse(LENS[k].u);
+function radialLens(k) { const u = r => r * (1 + k * Math.min(r * r, 3)); return {u, d: inverse(u)}; }
+function radialMap(fn, x, y, cx, cy, fpx) {
+  const dx = x - cx, dy = y - cy, r = Math.hypot(dx, dy) / fpx;
+  if (!r) return [x, y];
+  const s = fn(r) / r;
+  return [cx + dx * s, cy + dy * s];
+}
+
+// stars of one part of the picture as a virtual camera pointing there sees them (exact re-projection)
+function windowOf(stars, W, H, fpx, ox, oy, Rw) {
+  const cx = W / 2, cy = H / 2;
+  const unit = v => { const l = Math.hypot(v[0], v[1], v[2]); return [v[0] / l, v[1] / l, v[2] / l]; };
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const a = unit([ox - cx, oy - cy, fpx]), e1 = unit(cross([0, 1, 0], a)), e2 = cross(a, e1);
+  const size = Math.round(2 * Rw), out = [];
+  for (const s of stars) {
+    const v = [s.x - cx, s.y - cy, fpx], z = v[0] * a[0] + v[1] * a[1] + v[2] * a[2];
+    const x = size / 2 + fpx * (v[0] * e1[0] + v[1] * e1[1] + v[2] * e1[2]) / z;
+    const y = size / 2 + fpx * (v[0] * e2[0] + v[1] * e2[1] + v[2] * e2[2]) / z;
+    if (x >= 0 && y >= 0 && x < size && y < size) out.push({x, y, f: s.f});
+  }
+  const back = (x, y) => {
+    const u = (x - size / 2) / fpx, w = (y - size / 2) / fpx, v = [0, 1, 2].map(i => a[i] + u * e1[i] + w * e2[i]);
+    return [cx + fpx * v[0] / v[2], cy + fpx * v[1] / v[2]];
+  };
+  return {det: {stars: out}, size, back};
+}
+
+// parts of the picture to try, best first: where there are many stars (away from foreground and cloud)
+function skyWindows(stars, W, H) {
+  const Rw = 0.33 * Math.min(W, H), list = [];
+  for (let iy = 0; iy < 5; iy++) for (let ix = 0; ix < 5; ix++) {
+    const ox = Rw + (W - 2 * Rw) * ix / 4, oy = Rw + (H - 2 * Rw) * iy / 4;
+    // brighter detections count for more; the upper part of a picture is more often sky
+    const C = Rw / 4, cells = new Map();
+    for (const s of stars) if (Math.hypot(s.x - ox, s.y - oy) < Rw) { const k = Math.floor(s.x / C) + ',' + Math.floor(s.y / C); cells.set(k, (cells.get(k) || 0) + 1); }
+    let n = 0;
+    for (const v of cells.values()) n += Math.min(v, 6);
+    list.push({ox, oy, Rw, n: n * (1.25 - 0.5 * oy / H)});
+  }
+  list.sort((p, q) => q.n - p.n);
+  const pick = [];
+  for (const w of list) if (w.n >= 20 && pick.every(p => Math.hypot(p.ox - w.ox, p.oy - w.oy) > 0.8 * Rw)) pick.push(w);
+  return pick.slice(0, 5);
+}
+
+// from a solution of one window: grow the match over the whole picture (pinhole coordinates U)
+function growWhole(stars, U, W, H, seed, scaleNom, fpx, lens) {
+  const cx = W / 2, cy = H / 2;
+  let sx = 0, sy = 0; for (const p of seed) { sx += p[0]; sy += p[1]; } sx /= seed.length; sy /= seed.length;
+  const m0 = seed.reduce((a, p) => a + Math.hypot(p[0] - sx, p[1] - sy), 0) / seed.length;
+  const mid = tanInv(0, 0, seed[0][2], seed[0][3]);
+  let ra0 = 0, de0 = 0;
+  { let v = [0, 0, 0]; for (const p of seed) { const a = p[2] * D2R, d = p[3] * D2R; v[0] += Math.cos(d) * Math.cos(a); v[1] += Math.cos(d) * Math.sin(a); v[2] += Math.sin(d); }
+    ra0 = (Math.atan2(v[1], v[0]) * R2D + 360) % 360; de0 = Math.atan2(v[2], Math.hypot(v[0], v[1])) * R2D; }
+  void mid;
+  const catIdx = coneStars(ra0, de0, Math.min(85, Math.atan(Math.hypot(W, H) * scaleNom / AS) * R2D), 6000);
+  let wcs = fitWCS(W, H, seed, ra0, de0, seed.length >= 30 ? 2 : 1), pairs = seed;
+  const Rn = Math.hypot(W, H);
+  for (let rad = Math.max(1.5 * m0, 0.15 * Rn), last = 0; last < 3; rad *= 1.2) {
+    if (rad > Rn) last++;
+    const sub = U.filter(q => Math.hypot(q.x - sx, q.y - sy) <= rad);
+    const m = matchStars(sub, wcs, catIdx, last > 1 ? 3 : 5, 0).pairs;
+    if (m.length < 10) continue;
+    const order = m.length >= 200 && rad > 0.7 * Rn ? 5 : m.length >= 120 && rad > 0.5 * Rn ? 4 : m.length >= 60 && rad > 0.35 * Rn ? 3 : m.length >= 25 ? 2 : 1;
+    let w2 = fitWCS(W, H, m, ra0, de0, order);
+    const res = m.map(p => { const q = w2.sky2pix(p[2], p[3]); return q ? Math.hypot(q[0] - p[0], q[1] - p[1]) : 99; });
+    const med = res.slice().sort((a, b) => a - b)[res.length >> 1];
+    pairs = m.filter((p, i) => res[i] < Math.max(1.5, 3 * med));
+    if (pairs.length < 10) return null;
+    wcs = fitWCS(W, H, pairs, ra0, de0, order);
+  }
+  const fin = matchStars(U, wcs, catIdx, 3, 0);
+  const chance = U.length * fin.nProj / (W * H) * Math.PI * 9;
+  if (fin.pairs.length < Math.max(20, 4 * chance)) return null;
+  // the answer in picture pixels (through the lens model)
+  const w = wcs, L = LENS[lens];
+  const out = {W, H, ra0: w.ra0, de0: w.de0, order: w.order,
+    pix2sky: (x, y) => { const p = radialMap(L.u, x, y, cx, cy, fpx); return w.pix2sky(p[0], p[1]); },
+    sky2pix: (ra, de) => { const p = w.sky2pix(ra, de); return p ? radialMap(L.d, p[0], p[1], cx, cy, fpx) : null; }};
+  const c = out.pix2sky(cx, cy), e = out.pix2sky(cx + 1, cy), n = out.pix2sky(cx, cy + 1), up = out.pix2sky(cx, cy - 10);
+  const scale = Math.sqrt(sep(c[0], c[1], e[0], e[1]) * sep(c[0], c[1], n[0], n[1])) * 3600;
+  const rms = Math.sqrt(fin.pairs.reduce((a, p) => a + p[4] * p[4], 0) / fin.pairs.length);
+  return {wcs: out, ra: c[0], de: c[1], scale, rot: ((bearing(c[0], c[1], up[0], up[1]) % 360) + 360) % 360, nMatch: fin.pairs.length,
+    rmsPx: rms, rmsArcsec: rms * scale, fieldW: W * scale / 3600, fieldH: H * scale / 3600, kScale: scale / scaleNom, chance, lens,
+    pairs: fin.pairs};
+}
+
+async function solveWindow(det, W, H, pixelUm, focal, win, lens, opts) {
+  const cx = W / 2, cy = H / 2, fpx = focal * 1000 / pixelUm, scale = 206.265 * pixelUm / focal, L = LENS[lens];
+  const undistort = l => det.stars.map(s => { const p = radialMap(LENS[l].u, s.x, s.y, cx, cy, fpx); return {x: p[0], y: p[1], f: s.f}; });
+  const U = undistort(lens);
+  const o = radialMap(L.u, win.ox, win.oy, cx, cy, fpx);
+  const V = windowOf(U, W, H, fpx, o[0], o[1], win.Rw);
+  const sol = await solve(V.det, V.size, V.size, scale, opts);
+  const seed = sol.pairs.map(p => { const q = V.back(p[0], p[1]); return [q[0], q[1], p[2], p[3]]; });
+  let full = growWhole(det.stars, U, W, H, seed, scale, fpx, lens);
+  // fit the lens: from the same matches, try radial terms and keep the one that explains the most stars
+  const from = full ? full.pairs : sol.pairs.map(p => { const q = V.back(p[0], p[1]), o2 = radialMap(L.d, q[0], q[1], cx, cy, fpx); return [o2[0], o2[1], p[2], p[3]]; });
+  const value = r => r ? r.nMatch / (1 + r.rmsPx * r.rmsPx) : 0;
+  for (const k of [-0.1, -0.06, -0.03, 0, 0.03, 0.07, 0.11, 0.15, 0.2]) {
+    const name = 'k' + k;
+    if (!LENS[name]) LENS[name] = radialLens(k);
+    const sd = from.map(p => { const q = radialMap(LENS[name].u, p[0], p[1], cx, cy, fpx); return [q[0], q[1], p[2], p[3]]; });
+    const r = growWhole(det.stars, undistort(name), W, H, sd, scale, fpx, name);
+    if (value(r) > value(full)) full = r;
+  }
+  if (!full) throw new Error('no match found (window solution did not hold over the picture)');
+  full.mirrored = sol.mirrored; full.tiles = sol.tiles;
+  return full;
+}
+
+// detections closer together than this are pieces of one trailed or bloated star: keep the brightest
+function mergeClose(det, W, H) {
+  const R = 0.008 * Math.max(W, H), keep = [];
+  for (const s of det.stars) if (keep.every(k => Math.hypot(k.x - s.x, k.y - s.y) > R)) keep.push(s);
+  return {stars: keep};
+}
+
+/* solve without trusting the focal length or the whole frame. focal = real focal length in mm, or null/0 when the
+   photo has none. opts as for solve (hints, progress), plus maxMs (give-up time). The result carries focalUsed. */
+async function searchAuto(det, W, H, pixelUm, focal, opts) {
+  opts = opts || {};
+  const hints = opts.hints || [];
+  const diagMm = Math.hypot(W, H) * pixelUm / 1000, shortMm = Math.min(W, H) * pixelUm / 1000;
+  const f35mm = f35 => f35 * diagMm / 43.27;
+  const ladder = [18, 23, 29, 36, 45, 57, 72, 90, 112, 140, 175, 220, 280, 350, 440, 550, 700, 880, 1100, 1400, 14, 11].map(f35mm);
+  const wide = f => Math.atan(shortMm / 2 / f) * R2D > 14;
+  const wins = skyWindows(det.stars, W, H), merged = mergeClose(det, W, H);
+  const makePlan = focal => {
+  const plan = [], done = new Set();
+  const near = focal ? ladder.slice().sort((a, b) => Math.abs(Math.log(a / focal)) - Math.abs(Math.log(b / focal))).filter(f => Math.abs(Math.log(f / focal)) > 0.1).slice(0, 4) : [];
+  // {f, allSky, deep, det, win, lens, ms: time slice}
+  const add = a => { const k = [Math.round(25 * Math.log(a.f)), a.allSky, !!a.deep, a.det === merged, a.win ? wins.indexOf(a.win) : -1, a.det === merged, a.lens || ''].join(); if (!done.has(k)) { done.add(k); plan.push(a); } };
+  const windows = (f, nw, lens, ms, d) => { for (const win of wins.slice(0, nw)) add({f, allSky: true, win, lens, ms, det: d || det}); };
+  if (focal) {
+    if (hints.length) for (const m of [1, 0.8, 1.25, 1 / 1.5, 1.5]) add({f: focal * m, allSky: false, det, ms: 2500});
+    if (hints.length) add({f: focal, allSky: false, deep: true, det, ms: 2500});
+    add({f: focal, allSky: true, det, ms: wide(focal) ? 2500 : 5000});
+    if (wide(focal)) {
+      for (const m of [1, 1.19]) {
+        windows(focal * m, 2, 'none', 1300); windows(focal * m, 2, 'barrel', 1300);
+        if (m === 1) for (const f of near.slice(0, 2)) add({f, allSky: true, det, ms: 1500});
+      }
+      windows(focal, 3, 'fish', 1000, merged);
+      windows(focal, 2, 'none', 1000, merged);
+      for (const m of [0.86, 1.4]) { windows(focal * m, 2, 'none', 1000); windows(focal * m, 1, 'barrel', 1000); }
+      windows(focal, 2, 'fish', 1000);
+      windows(focal, 1, 'pin', 1000);
+      add({f: focal, allSky: true, det: merged, ms: 1000});
+      windows(focal, 5, 'none', 1000);
+    } else {
+      for (const f of near) add({f, allSky: true, det, ms: 4800});
+      add({f: focal, allSky: true, deep: true, det, ms: 3000});
+    }
+  }
+  // the ladder, nearest to the given focal length first; few stars (cloud) cannot repay a long search
+  if (det.stars.length >= 50 || !focal) {
+    const rest = focal ? ladder.slice().sort((a, b) => Math.abs(Math.log(a / focal)) - Math.abs(Math.log(b / focal))) : ladder;
+    if (hints.length) for (const f of rest) add({f, allSky: false, det, ms: 2000});
+    for (const f of rest) {
+      add({f, allSky: true, det, ms: focal ? 3000 : wide(f) ? 2500 : 8000});
+    }
+  }
+  return plan;
+  };
+  // another possible pixel pitch is the same as another focal length at the first pitch
+  const own = makePlan(focal);
+  const others = (focal && opts.altPixelUm || []).map(um => makePlan(focal * pixelUm / um));
+  // first every scale once, then one turn of the stated scale between turns of the others
+  const plan = [];
+  if (others.length) {
+    plan.push(own.shift(), ...others.map(p => p.shift()));
+    for (let i = 0; own.length || others.some(p => p.length); i++) {
+      for (let j = 0; j < 2 && own.length; j++) plan.push(own.shift());
+      const p = others[i % others.length];
+      if (p.length) plan.push(p.shift());
+    }
+  } else plan.push(...own);
+  const budget = opts.maxMs || (focal ? 30000 : 120000), user = opts.progress;
+  let t0 = performance.now();
+  let end = 0, userStop = false;
+  const progress = async msg => {
+    if (user && await user(msg) === 'cancel') { userStop = true; return 'cancel'; }
+    return performance.now() > end ? 'cancel' : undefined;
+  };
+  let best = null, nBest = 0;
+  // longest plausible diagonal field (deg) over the possible pixel pitches
+  const maxDiag = !focal ? 180 : Math.max(...[pixelUm, ...(opts.altPixelUm || [])].map(um => 2 * Math.atan(Math.hypot(W, H) * um / 2000 / focal) * R2D));
+  let wideDone = det.stars.length < 20;
+  const tryWide = async () => {
+    wideDone = true;
+    const left = t0 + budget - performance.now();
+    if (left < 500) return null;
+    end = t0 + budget;
+    // without a focal length, or for a long lens, the older plan keeps its full time: the index time is added on top
+    const w0 = performance.now(), extra = !focal || maxDiag <= 25;
+    try {
+      const sol = await solveWide(det, W, H, {progress, debug: opts.debug, focalPx: focal ? focal * 1000 / pixelUm : 0, maxMs: Math.min(left, opts.wideMs || (maxDiag > 25 ? 0.6 * Math.min(budget, 60000) : 5000))});
+      sol.focalUsed = sol.kScale ? focal && sol.fieldW ? W * pixelUm / 1000 / (2 * Math.tan(sol.fieldW * D2R / 2)) : null : null;
+      sol.via = 'index';
+      // a loose fit: the older matcher, started at this pointing and scale, has a more flexible polynomial; keep the better
+      if (sol.rmsPx > 0.7) {
+        const value = s => s.nMatch / (0.2 + s.rmsPx * s.rmsPx);
+        for (const m of [1, 1.04]) {
+          end = performance.now() + 2500;
+          try {
+            const s2 = await solve(det, W, H, sol.scale * m, {hints: [{ra: sol.ra, de: sol.de, radius: 4, label: 'index'}], allSky: false, progress});
+            if (sep(s2.ra, s2.de, sol.ra, sol.de) < 3 && s2.rmsPx < sol.rmsPx && value(s2) > value(sol)) { s2.via = 'index + sky'; return s2; }
+          } catch (e) { if (userStop) throw new Error('cancelled'); }
+        }
+      }
+      return sol;
+    } catch (e) {
+      if (userStop || e.message === 'cancelled') throw new Error('cancelled');
+      if (opts.debug) opts.debug.push(['wide', e.message]);
+      if (extra) t0 += performance.now() - w0;
+      return null;
+    }
+  };
+  if (maxDiag > 25) { const s = await tryWide(); if (s) return s; }
+  for (const a of plan) {
+    if (!wideDone && performance.now() - t0 > 8000) { const s = await tryWide(); if (s) return s; }
+    if (!a.allSky && !hints.length) continue;
+    const now = performance.now();
+    if (now - t0 > budget) break;
+    end = Math.min(now + a.ms * Math.max(1, Math.min(budget, 60000) / 15000), t0 + budget);   // longer budget, longer turns (up to 60 s)
+    const o = Object.assign({}, opts, {tol: a.win ? 0.018 : opts.tol, hints: a.win ? [] : hints, allSky: a.allSky, deep: a.deep, progress});
+    try {
+      const sol = a.win ? await solveWindow(a.det, W, H, pixelUm, a.f, a.win, a.lens, o)
+        : await solve(a.det, W, H, 206.265 * pixelUm / a.f, o);
+      sol.focalUsed = a.f; sol.via = (a.win ? 'window ' + a.lens : a.deep ? 'deep' : a.det === merged ? 'merged' : a.allSky ? 'sky' : 'hint');
+      if (!a.win || sol.rmsPx < 0.7) return sol;
+      if (sol.rmsPx > 1.3) continue;                          // random matches average about 2 px: not trustworthy
+      const v = s => s.nMatch / (0.2 + s.rmsPx * s.rmsPx);
+      if (!best || v(sol) > v(best)) best = sol;
+      if (++nBest >= 3) return best;
+    } catch (e) {
+      if (userStop) throw new Error('cancelled');
+      if (det.stars.length < 12) throw e;
+    }
+  }
+  if (best) return best;
+  if (!wideDone) { const s = await tryWide(); if (s) return s; }
+  throw new Error('no match found within ' + Math.round((performance.now() - t0) / 1000) + ' s. Check the focal length, or take a longer exposure.');
+}
+
+/* A solution can be right in one part of the picture and wrong in another. In each cell of a 4 x 3 grid, fit a local
+   shift + linear term to the nearby catalogue stars: if that explains clearly more detections than the solution itself,
+   the solution is off there by the size of the local correction. Cells with no stars (foreground) gain nothing. */
+function regionCheck(stars, pts, W, H, rms) {
+  const NX = W >= H ? 4 : 3, NY = W >= H ? 3 : 4, diag = Math.hypot(W, H);
+  const TOL = 2, REACH = Math.max(14, 0.008 * diag), bad = [], unchecked = [];
+  const boxes = [{gx: -1, gy: -1, x0: 0.33 * W, x1: 0.67 * W, y0: 0.33 * H, y1: 0.67 * H}];     // the middle, then the grid
+  for (let gy = 0; gy < NY; gy++) for (let gx = 0; gx < NX; gx++) boxes.push({gx, gy, x0: gx * W / NX, x1: (gx + 1) * W / NX, y0: gy * H / NY, y1: (gy + 1) * H / NY});
+  for (const {gx, gy, x0, x1, y0, y1} of boxes) {
+    const d = stars.filter(s => s.x >= x0 && s.x < x1 && s.y >= y0 && s.y < y1);
+    if (d.length < 10) continue;
+    const c = pts.filter(p => p[0] >= x0 - REACH && p[0] < x1 + REACH && p[1] >= y0 - REACH && p[1] < y1 + REACH);
+    if (c.length < 8) { if (d.length >= 20) unchecked.push({gx, gy}); continue; }
+    const near = d.map(s => c.filter(p => Math.abs(p[0] - s.x) < REACH && Math.abs(p[1] - s.y) < REACH));
+    // pairs (detection, nearest catalogue star) after mapping the detection with T
+    const match = (T, tol) => {
+      const out = [];
+      d.forEach((s, i) => {
+        const [u, v] = T(s.x, s.y);
+        let bd = tol * tol, b = null;
+        for (const p of near[i]) { const q = (p[0] - u) ** 2 + (p[1] - v) ** 2; if (q < bd) { bd = q; b = p; } }
+        if (b) out.push([s.x, s.y, b[0], b[1]]);
+      });
+      return out;
+    };
+    const n0 = match((x, y) => [x, y], TOL).length;
+    // most common offsets between detections and catalogue stars
+    const vote = new Map();
+    d.forEach((s, i) => { for (const p of near[i]) { const k = Math.round((p[0] - s.x) / 3) + ',' + Math.round((p[1] - s.y) / 3); vote.set(k, (vote.get(k) || 0) + 1); } });
+    const top = [...vote].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k]) => k.split(',').map(v => 3 * v));
+    let best = {n: 0, off: 0};
+    for (const [dx, dy] of top) {
+      let T = (x, y) => [x + dx, y + dy];
+      for (const tol of [5, 4, 3, 2.5]) {
+        const m = match(T, tol);
+        if (m.length < 6) break;
+        // least squares: offset = a + b (x - mx) + c (y - my), for each axis
+        let mx = 0, my = 0, au = 0, av = 0;
+        for (const p of m) { mx += p[0]; my += p[1]; au += p[2] - p[0]; av += p[3] - p[1]; }
+        mx /= m.length; my /= m.length; au /= m.length; av /= m.length;
+        let sxx = 0, sxy = 0, syy = 0, xu = 0, yu = 0, xv = 0, yv = 0;
+        for (const p of m) {
+          const x = p[0] - mx, y = p[1] - my, u = p[2] - p[0] - au, v = p[3] - p[1] - av;
+          sxx += x * x; sxy += x * y; syy += y * y; xu += x * u; yu += y * u; xv += x * v; yv += y * v;
+        }
+        const det = sxx * syy - sxy * sxy || 1;
+        const bu = (syy * xu - sxy * yu) / det, cu = (sxx * yu - sxy * xu) / det, bv = (syy * xv - sxy * yv) / det, cv = (sxx * yv - sxy * xv) / det;
+        T = (x, y) => [x + au + bu * (x - mx) + cu * (y - my), y + av + bv * (x - mx) + cv * (y - my)];
+      }
+      const m = match(T, TOL);
+      if (m.length > best.n) {
+        const off = m.map(p => { const q = T(p[0], p[1]); return Math.hypot(q[0] - p[0], q[1] - p[1]); }).sort((a, b) => a - b);
+        best = {n: m.length, off: off[off.length >> 1]};
+      }
+    }
+    const chance = d.length * c.length / ((x1 - x0 + 2 * REACH) * (y1 - y0 + 2 * REACH)) * Math.PI * TOL * TOL;
+    if (best.n >= Math.max(8, 4 * chance + 5, 1.4 * n0 + 3) && best.off > Math.max(2, 2 * rms)) bad.push({gx, gy, off: best.off});
+    else if (d.length >= 20 && n0 <= Math.max(0.05 * d.length, chance + 2)) unchecked.push({gx, gy});
+  }
+  return {bad, unchecked, NX, NY};
+}
+/* sets sol.loose and, when part of the picture cannot be trusted, sol.warn = {level, centre, text}.
+   level 'partial': measured to be off there (or a loose fit overall); 'unchecked': many detections there but none
+   confirmed (a wrong fit, or just foreground). centre: the middle of the picture is affected too. */
+function assessSolution(det, W, H, sol) {          // det: more stars than the solver used make a better check
+  const C = CAT, diag = Math.hypot(sol.fieldW, sol.fieldH) / 2, pts = [];
+  for (const k of coneStars(sol.ra, sol.de, Math.min(85, diag * 1.15), Math.max(2000, 3 * det.stars.length))) {
+    const p = sol.wcs.sky2pix(C.ra[k], C.de[k]);
+    if (p && p[0] >= -20 && p[1] >= -20 && p[0] < W + 20 && p[1] < H + 20) pts.push(p);
+  }
+  const q = regionCheck(det.stars, pts, W, H, sol.rmsPx);
+  const mid = c => { if (c.gx < 0) return true; const x = (c.gx + 0.5) / q.NX, y = (c.gy + 0.5) / q.NY; return Math.abs(x - 0.5) < 0.2 && Math.abs(y - 0.5) < 0.2; };
+  const word = c => {
+    if (c.gx < 0) return 'middle';
+    const x = (c.gx + 0.5) / q.NX, y = (c.gy + 0.5) / q.NY;
+    const v = y < 0.34 ? 'top' : y > 0.66 ? 'bottom' : '', h = x < 0.34 ? 'left' : x > 0.66 ? 'right' : '';
+    return v && h ? v + ' ' + h : v || (h ? h + ' side' : 'middle');
+  };
+  const where = list => Array.from(new Set(list.map(word))).join(', ');
+  sol.loose = !!sol.loose || sol.rmsPx > 1;
+  sol.warn = null;
+  if (sol.loose || q.bad.length) {
+    sol.warn = {level: 'partial', centre: sol.loose || q.bad.some(mid), text: 'Only partly accurate. '
+      + (q.bad.length ? 'Positions are off in the ' + where(q.bad) + ' of the picture. ' : 'The star fit is loose. ')
+      + (q.bad.some(mid) ? 'Even the centre position may be wrong: do not rely on it.'
+        : 'The pointing near the centre is probably right, but do not rely on labels or coordinates away from it.')};
+  } else if (q.unchecked.length) {
+    sol.warn = {level: 'unchecked', centre: q.unchecked.some(mid), text: 'No stars could be confirmed in the ' + where(q.unchecked)
+      + ' of the picture. If that part is sky (not ground, trees or cloud), do not rely on positions there.'};
+  }
+  return sol;
+}
+
+async function solveAuto(det, W, H, pixelUm, focal, opts) {
+  const sol = await searchAuto(det, W, H, pixelUm, focal, opts);
+  return assessSolution(opts && opts.checkStars ? {stars: opts.checkStars} : det, W, H, sol);
+}
+
+/* ---------------- all-sky pattern index for wide fields ----------------
+   Quads of bright stars over the whole sky, hashed by the five ratios of their six chord lengths (scale invariant).
+   Quads of detections are looked up; each hit gives focal length and pointing, which is checked against more stars,
+   fitted with one radial term and handed to growWhole. No focal length or position is needed. */
+const IX_R = [6, 12, 24];                       // pattern radii (deg); stars of one level are at least R/4 apart
+const IX_NB = 7, IX_TOL = 0.012, IX_BIN = 0.05, IX_BUCKETS = 1 << 18;
+const VF_MAG = [5, 6, 7];                       // catalogue depths used to check a hit
+let IX = null;
+
+function unitVec(ra, de) { const a = ra * D2R, d = de * D2R; return [Math.cos(d) * Math.cos(a), Math.cos(d) * Math.sin(a), Math.sin(d)]; }
+
+// stars in cubic cells of side >= the largest query distance
+function vecGrid(xyz, list, size) {
+  const n = Math.ceil(2 / size) + 1, cells = new Map();
+  const key = (i, j, k) => (i * n + j) * n + k;
+  for (const s of list) {
+    const k = key(Math.floor((xyz[3 * s] + 1) / size), Math.floor((xyz[3 * s + 1] + 1) / size), Math.floor((xyz[3 * s + 2] + 1) / size));
+    let c = cells.get(k); if (!c) cells.set(k, c = []); c.push(s);
+  }
+  return {size, cells, key, list};
+}
+// nearest star within chord distance r (r <= size / 2): only the 8 cells around the point can hold it
+function nearest(g, xyz, x, y, z, r) {
+  const f = v => { const t = (v + 1) / g.size, i = Math.floor(t); return t - i < 0.5 ? i - 1 : i; };
+  const i0 = f(x), j0 = f(y), k0 = f(z);
+  let best = -1, bd = r * r;
+  for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) for (let c = 0; c < 2; c++) {
+    const L = g.cells.get(g.key(i0 + a, j0 + b, k0 + c)); if (!L) continue;
+    for (const s of L) { const dx = xyz[3 * s] - x, dy = xyz[3 * s + 1] - y, dz = xyz[3 * s + 2] - z, d = dx * dx + dy * dy + dz * dz; if (d < bd) { bd = d; best = s; } }
+  }
+  return best;
+}
+
+// vertex order (by summed distance to the others, so the two lists correspond) and the five sorted ratios
+const QD = new Float64Array(6), QS = new Float64Array(4), QO = [0, 1, 2, 3], QR = new Float64Array(5);
+const PAIRS = [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]];
+function quadCode(P, a, b, c, d) {              // P: flat unit vectors; returns the longest chord
+  const id = [a, b, c, d];
+  QS.fill(0);
+  for (let e = 0; e < 6; e++) {
+    const i = PAIRS[e][0], j = PAIRS[e][1], p = 3 * id[i], q = 3 * id[j];
+    const v = Math.sqrt((P[p] - P[q]) ** 2 + (P[p + 1] - P[q + 1]) ** 2 + (P[p + 2] - P[q + 2]) ** 2);
+    QD[e] = v; QS[i] += v; QS[j] += v;
+  }
+  for (let i = 0; i < 4; i++) QO[i] = i;
+  for (let i = 1; i < 4; i++) { const t = QO[i]; let j = i - 1; while (j >= 0 && QS[QO[j]] > QS[t]) { QO[j + 1] = QO[j]; j--; } QO[j + 1] = t; }
+  for (let i = 1; i < 6; i++) { const t = QD[i]; let j = i - 1; while (j >= 0 && QD[j] < t) { QD[j + 1] = QD[j]; j--; } QD[j + 1] = t; }
+  for (let i = 0; i < 5; i++) QR[i] = QD[i + 1] / QD[0];
+  return QD[0];
+}
+const bucketOf = (a, b, c, d, e) => ((((a * 31 + b) * 31 + c) * 31 + d) * 31 + e) % IX_BUCKETS;
+
+function buildIndex() {
+  if (IX && IX.cat === CAT) return IX;
+  const t0 = performance.now(), C = CAT;
+  const bright = [];
+  for (let k = 0; k < C.n; k++) if (C.mag[k] < 8.6) bright.push(k);
+  bright.sort((a, b) => C.mag[a] - C.mag[b]);
+  const n = bright.length, xyz = new Float64Array(3 * n), mag = new Float32Array(n);
+  for (let s = 0; s < n; s++) { const k = bright[s]; xyz.set(unitVec(C.ra[k], C.de[k]), 3 * s); mag[s] = C.mag[k]; }
+  const star = [], quads = [], codes = [], seen = new Int32Array(1 << 21), mask = seen.length - 1;     // quad number + 1
+  const isNew = v => {
+    let h = 0;
+    for (let i = 0; i < 4; i++) h = (Math.imul(h, 92821) + v[i]) | 0;
+    for (h = (h ^ (h >>> 13)) & mask; seen[h]; h = (h + 1) & mask) {
+      const o = 4 * (seen[h] - 1), q = quads.slice(o, o + 4).sort((a, b) => a - b);
+      if (q[0] === v[0] && q[1] === v[1] && q[2] === v[2] && q[3] === v[3]) return false;
+    }
+    seen[h] = quads.length / 4 + 1;
+    return true;
+  };
+  for (const R of IX_R) {
+    const sMin = 2 * Math.sin(R / 4 * D2R / 2), rMax = 2 * Math.sin(R * D2R / 2);
+    const cells = vecGrid(xyz, [], 2 * sMin), lvl = [];
+    for (let s = 0; s < n; s++) {                               // brightest first: keep if nothing kept nearby
+      const x = xyz[3 * s], y = xyz[3 * s + 1], z = xyz[3 * s + 2];
+      if (nearest(cells, xyz, x, y, z, sMin) >= 0) continue;
+      const k = cells.key(Math.floor((x + 1) / cells.size), Math.floor((y + 1) / cells.size), Math.floor((z + 1) / cells.size));
+      let c = cells.cells.get(k); if (!c) cells.cells.set(k, c = []); c.push(s); lvl.push(s);
+    }
+    const g = vecGrid(xyz, lvl, rMax);
+    for (const a of lvl) {
+      const x = xyz[3 * a], y = xyz[3 * a + 1], z = xyz[3 * a + 2], nb = [];
+      const i0 = Math.floor((x + 1) / g.size), j0 = Math.floor((y + 1) / g.size), k0 = Math.floor((z + 1) / g.size);
+      for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) for (let k = -1; k <= 1; k++) {
+        const L = g.cells.get(g.key(i0 + i, j0 + j, k0 + k)); if (!L) continue;
+        for (const s of L) if (s !== a && (xyz[3 * s] - x) ** 2 + (xyz[3 * s + 1] - y) ** 2 + (xyz[3 * s + 2] - z) ** 2 < rMax * rMax) nb.push(s);
+      }
+      nb.sort((p, q) => p - q);                                 // index order = brightness order
+      const m = Math.min(IX_NB, nb.length);
+      for (let b = 0; b < m; b++) for (let c = b + 1; c < m; c++) for (let d = c + 1; d < m; d++) {
+        const v = [a, nb[b], nb[c], nb[d]].sort((p, q) => p - q);
+        if (!isNew(v)) continue;
+        quadCode(xyz, v[0], v[1], v[2], v[3]);
+        for (let i = 0; i < 4; i++) quads.push(v[QO[i]]);
+        for (let i = 0; i < 5; i++) codes.push(QR[i]);
+      }
+    }
+    star.push(lvl.length);
+  }
+  // counting sort into buckets
+  const nq = quads.length / 4, start = new Int32Array(IX_BUCKETS + 1), of = new Int32Array(nq);
+  for (let q = 0; q < nq; q++) {
+    const b = i => Math.floor(codes[5 * q + i] / IX_BIN);
+    of[q] = bucketOf(b(0), b(1), b(2), b(3), b(4)); start[of[q] + 1]++;
+  }
+  for (let i = 0; i < IX_BUCKETS; i++) start[i + 1] += start[i];
+  const fill = start.slice(0, IX_BUCKETS), Q = new Int32Array(4 * nq), K = new Uint16Array(5 * nq);
+  for (let q = 0; q < nq; q++) {
+    const p = fill[of[q]]++;
+    for (let i = 0; i < 4; i++) Q[4 * p + i] = quads[4 * q + i];
+    for (let i = 0; i < 5; i++) K[5 * p + i] = Math.round(codes[5 * q + i] * 65535);
+  }
+  // check grids and their mean density per solid angle in 20-degree-sized cells (for the chance level)
+  const vf = VF_MAG.map(lim => {
+    const list = []; for (let s = 0; s < n && mag[s] < lim; s++) list.push(s);
+    const dens = vecGrid(xyz, list, 0.35);
+    return {lim, g: vecGrid(xyz, list, 0.07), dens, all: list.length / (4 * Math.PI)};
+  });
+  IX = {cat: C, xyz, mag, bright, start, Q, K, nq, vf, levelStars: star, buildMs: performance.now() - t0,
+    bytes: Q.byteLength + K.byteLength + start.byteLength + xyz.byteLength};
+  return IX;
+}
+
+function freeIndex() { IX = null; }      // ~16 MB; rebuilt when next needed
+
+// local star density (per steradian): the cube cell the direction falls in, cut by the sphere (area ~ side^2)
+function densAt(v, x, y, z) {
+  const g = v.dens, s = g.size;
+  let n = 0;
+  for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) {
+    const L = g.cells.get(g.key(Math.floor((x + 1) / s) + a, Math.floor((y + 1) / s) + b, Math.floor((z + 1) / s) + c));
+    if (L) n += L.length;
+  }
+  return Math.max(0.5 * v.all, n / (9 * s * s * 1.2));          // a 3x3x3 block cuts about 11 side^2 of the sphere
+}
+
+// log10 of the binomial tail P(X >= k), n trials of probability p
+function logTail(n, k, p) {
+  if (k <= n * p) return 0;
+  let lt = 0;
+  for (let i = 0; i < k; i++) lt += Math.log((n - i) / (k - i));
+  lt += k * Math.log(p) + (n - k) * Math.log(1 - p);
+  let sum = 1, term = 1;
+  for (let i = k; i < n; i++) { term *= (n - i) / (i + 1) * p / (1 - p); sum += term; if (term < 1e-6) break; }
+  return (lt + Math.log(sum)) / Math.LN10;
+}
+
+// rotation R (row-major, camera -> sky) that best maps the rays onto the star vectors (Davenport's q method)
+function wahba(rays, sky) {
+  const B = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < rays.length; i++) for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) B[3 * a + b] += sky[i][a] * rays[i][b];
+  const tr = B[0] + B[4] + B[8], z = [B[7] - B[5], B[2] - B[6], B[3] - B[1]];
+  let M = [[tr, z[0], z[1], z[2]], [z[0], 2 * B[0] - tr, B[1] + B[3], B[2] + B[6]], [z[1], B[1] + B[3], 2 * B[4] - tr, B[5] + B[7]], [z[2], B[2] + B[6], B[5] + B[7], 2 * B[8] - tr]];
+  const shift = rays.length + 0.1;
+  for (let i = 0; i < 4; i++) M[i][i] += shift;
+  for (let s = 0; s < 12; s++) {                                // repeated squaring: power iteration of order 4096
+    const N = M.map(r => [0, 1, 2, 3].map(j => r[0] * M[0][j] + r[1] * M[1][j] + r[2] * M[2][j] + r[3] * M[3][j]));
+    let m = 0; for (const r of N) for (const v of r) m = Math.max(m, Math.abs(v));
+    M = N.map(r => r.map(v => v / m));
+  }
+  let c = 0; for (let i = 1; i < 4; i++) if (M[i][i] > M[c][c]) c = i;
+  const L = Math.hypot(M[0][c], M[1][c], M[2][c], M[3][c]);
+  const w = M[0][c] / L, x = M[1][c] / L, y = M[2][c] / L, u = M[3][c] / L;
+  return [1 - 2 * (y * y + u * u), 2 * (x * y - w * u), 2 * (x * u + w * y), 2 * (x * y + w * u), 1 - 2 * (x * x + u * u), 2 * (y * u - w * x),
+    2 * (x * u - w * y), 2 * (y * u + w * x), 1 - 2 * (x * x + y * y)];
+}
+
+// camera model: pixel offset (dx, dy) from the centre -> unit ray. par = x flipped (mirrored picture)
+function rayOf(dx, dy, f, k, par) {
+  const x = par * dx / f, y = dy / f, s = 1 + k * Math.min(x * x + y * y, 3), l = Math.hypot(x * s, y * s, 1);
+  return [x * s / l, y * s / l, 1 / l];
+}
+const rot = (R, v) => [R[0] * v[0] + R[1] * v[1] + R[2] * v[2], R[3] * v[0] + R[4] * v[1] + R[5] * v[2], R[6] * v[0] + R[7] * v[1] + R[8] * v[2]];
+
+// focal length (px) and rotation from four correspondences, or null if the shapes do not agree
+function fitQuad(pts, sky, par) {
+  const chords = f => { const r = pts.map(p => rayOf(p[0], p[1], f, 0, par)); return PAIRS.map(([i, j]) => Math.hypot(r[i][0] - r[j][0], r[i][1] - r[j][1], r[i][2] - r[j][2])); };
+  const want = PAIRS.map(([i, j]) => Math.hypot(sky[i][0] - sky[j][0], sky[i][1] - sky[j][1], sky[i][2] - sky[j][2]));
+  const sw = want.reduce((a, b) => a + b, 0);
+  let pix = 0; for (const [i, j] of PAIRS) pix += Math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]);
+  let f = pix / sw, d;
+  for (let it = 0; it < 8; it++) { d = chords(f); const k = d.reduce((a, b) => a + b, 0) / sw; f *= k; if (Math.abs(k - 1) < 1e-4) break; }
+  if (!(f > 0)) return null;
+  d = chords(f);
+  const big = Math.max(...want);
+  for (let e = 0; e < 6; e++) if (Math.abs(d[e] - want[e]) > 0.025 * big) return null;
+  const rays = pts.map(p => rayOf(p[0], p[1], f, 0, par));
+  const R = wahba(rays, sky);
+  for (let i = 0; i < 4; i++) { const w = rot(R, rays[i]); if (Math.hypot(w[0] - sky[i][0], w[1] - sky[i][1], w[2] - sky[i][2]) > 0.02 * big) return null; }
+  return {f, R, par, k: 0};
+}
+
+// how many of the check stars land on a catalogue star, against chance
+function checkHit(ctx, m, used) {
+  const {check, ix, diag} = ctx, tol = 0.006 * diag / m.f;
+  // depth: about twice as many catalogue stars as detections in the checked region
+  const omega = 2 * Math.PI * (1 - Math.cos(Math.atan(ctx.rCheck / m.f)));
+  let v = ix.vf[0];
+  for (const t of ix.vf) { v = t; if (t.all * omega > 1.5 * check.length) break; }
+  const tl = Math.min(tol, v.g.size / 2);
+  let n = 0, k = 0, ps = 0;
+  const pairs = [];
+  for (const s of check) {
+    if (used.includes(s.i)) continue;
+    const w = rot(m.R, rayOf(s.x, s.y, m.f, m.k, m.par));
+    const hit = nearest(v.g, ix.xyz, w[0], w[1], w[2], tl);
+    n++; ps += Math.min(0.6, densAt(v, w[0], w[1], w[2]) * Math.PI * tl * tl);
+    if (hit >= 0) { k++; pairs.push([s.i, hit]); }
+    if (n === 14 && k < 2) return null;
+  }
+  if (n < 8) return null;
+  return {k, n, logP: logTail(n, k, Math.max(0.005, ps / n)), pairs};
+}
+
+// Gauss-Newton on rotation, focal length and one radial term; pairs [dx, dy, skyVector]
+function fitCamera(m, pairs) {
+  for (let it = 0; it < 6; it++) {
+    const res = q => {
+      const [a, b, c] = q, R = m.R;
+      // small rotation about the camera axes
+      const R2 = [R[0] + R[1] * c - R[2] * b, R[1] - R[0] * c + R[2] * a, R[2] + R[0] * b - R[1] * a, R[3] + R[4] * c - R[5] * b, R[4] - R[3] * c + R[5] * a, R[5] + R[3] * b - R[4] * a,
+        R[6] + R[7] * c - R[8] * b, R[7] - R[6] * c + R[8] * a, R[8] + R[6] * b - R[7] * a];
+      const f = m.f * Math.exp(q[3]), k = m.k + q[4], out = [];
+      for (const p of pairs) { const w = rot(R2, rayOf(p[0], p[1], f, k, m.par)); out.push(w[0] - p[2][0], w[1] - p[2][1], w[2] - p[2][2]); }
+      return {out, R2, f, k};
+    };
+    const np = pairs.length >= 8 ? 5 : 4;
+    const r0 = res([0, 0, 0, 0, 0]).out, J = [];
+    for (let p = 0; p < np; p++) { const q = [0, 0, 0, 0, 0]; q[p] = 1e-5; const r1 = res(q).out; J.push(r1.map((v, i) => (v - r0[i]) / 1e-5)); }
+    const rows = r0.map((_, i) => J.map(col => col[i]));
+    const d = lsq(rows, [r0.map(v => -v)])[0], q = [0, 0, 0, 0, 0];
+    for (let p = 0; p < np; p++) q[p] = d[p] || 0;
+    if (!q.every(v => Math.abs(v) < 0.5)) return false;
+    const r = res(q);
+    // re-orthonormalise the rotation
+    const x = [r.R2[0], r.R2[3], r.R2[6]], y = [r.R2[1], r.R2[4], r.R2[7]];
+    const lx = Math.hypot(...x); for (let i = 0; i < 3; i++) x[i] /= lx;
+    const dot = x[0] * y[0] + x[1] * y[1] + x[2] * y[2]; for (let i = 0; i < 3; i++) y[i] -= dot * x[i];
+    const ly = Math.hypot(...y); for (let i = 0; i < 3; i++) y[i] /= ly;
+    const z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+    m.R = [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]];
+    m.f = r.f; m.k = Math.max(-0.2, Math.min(0.3, r.k));
+  }
+  return true;
+}
+
+// a promising hit: grow the match outward, then hand over to the full-frame lens fit
+function confirmHit(ctx, m, seed) {
+  const {det, ix, W, H, diag} = ctx, cx = W / 2, cy = H / 2, C = ix.cat;
+  const axis = rot(m.R, [0, 0, 1]);
+  const ra = (Math.atan2(axis[1], axis[0]) * R2D + 360) % 360, de = Math.asin(Math.max(-1, Math.min(1, axis[2]))) * R2D;
+  const near = coneStars(ra, de, Math.min(80, Math.atan(0.5 * diag / m.f) * R2D * 1.1), 2500), vec = new Float64Array(3 * near.length);
+  near.forEach((k, i) => vec.set(unitVec(C.ra[k], C.de[k]), 3 * i));
+  const grid = vecGrid(vec, near.map((_, i) => i), 0.07);
+  let pairs = seed.map(([i, s]) => [det.stars[i].x - cx, det.stars[i].y - cy, [ix.xyz[3 * s], ix.xyz[3 * s + 1], ix.xyz[3 * s + 2]], ix.bright[s]]);
+  if (!fitCamera(m, pairs)) return null;
+  for (const [frac, tolF] of [[0.2, 0.007], [0.27, 0.006], [0.34, 0.006], [0.42, 0.005], [0.51, 0.005], [0.51, 0.004]]) {
+    const tol = Math.min(0.034, tolF * diag / m.f), used = new Set(), next = [];
+    for (const s of det.stars) {
+      const dx = s.x - cx, dy = s.y - cy;
+      if (Math.hypot(dx, dy) > frac * diag) continue;
+      const w = rot(m.R, rayOf(dx, dy, m.f, m.k, m.par)), hit = nearest(grid, vec, w[0], w[1], w[2], tol);
+      if (hit >= 0 && !used.has(hit)) { used.add(hit); next.push([dx, dy, [vec[3 * hit], vec[3 * hit + 1], vec[3 * hit + 2]], near[hit]]); }
+    }
+    if (next.length < 8) return null;
+    pairs = next;
+    if (!fitCamera(m, pairs)) return null;
+  }
+  if (ctx.debug) ctx.debug.push(['grown', pairs.length, m.f, m.k]);
+  if (pairs.length < 14) return null;
+  // seed for the existing lens fit, in the coordinates of each trial lens
+  const scale = AS / m.f, px = pairs.map(p => [p[0] + cx, p[1] + cy, C.ra[p[3]], C.de[p[3]]]);
+  const value = r => r ? r.nMatch / (1 + r.rmsPx * r.rmsPx) : 0;
+  let best = null;
+  const k0 = Math.round(m.k * 50) / 50;
+  for (const k of [k0, k0 - 0.04, k0 + 0.04]) {
+    const name = 'k' + k.toFixed(2);
+    if (!LENS[name]) LENS[name] = radialLens(k);
+    const L = LENS[name];
+    const U = det.stars.map(s => { const p = radialMap(L.u, s.x, s.y, cx, cy, m.f); return {x: p[0], y: p[1], f: s.f}; });
+    const sd = px.map(p => { const q = radialMap(L.u, p[0], p[1], cx, cy, m.f); return [q[0], q[1], p[2], p[3]]; });
+    let r = growWhole(det.stars, U, W, H, sd, scale, m.f, name);
+    if (r) r = growWhole(det.stars, U, W, H, r.pairs.map(p => { const q = radialMap(L.u, p[0], p[1], cx, cy, m.f); return [q[0], q[1], p[2], p[3]]; }), scale, m.f, name) || r;
+    if (r) r.back = (x, y) => radialMap(L.d, x, y, cx, cy, m.f);
+    if (value(r) > value(best)) best = r;
+    if (best && best.rmsPx < 0.6) break;
+  }
+  // still loose: the lens term is off, try the whole range from the matches so far (as solveWindow does)
+  if (best && best.rmsPx > 0.7 && best.rmsPx < 1.5) {
+    const from = best.pairs;
+    for (const k of [-0.1, -0.06, -0.03, 0, 0.03, 0.07, 0.11, 0.15, 0.2]) {
+      const name = 'k' + k.toFixed(2);
+      if (!LENS[name]) LENS[name] = radialLens(k);
+      const L = LENS[name], map = (x, y) => radialMap(L.u, x, y, cx, cy, m.f);
+      const U = det.stars.map(s => { const p = map(s.x, s.y); return {x: p[0], y: p[1], f: s.f}; });
+      let r = growWhole(det.stars, U, W, H, from.map(p => { const q = best.back(p[0], p[1]), v = map(q[0], q[1]); return [v[0], v[1], p[2], p[3]]; }), scale, m.f, name);
+      if (r) { r.back = (x, y) => radialMap(L.d, x, y, cx, cy, m.f); if (value(r) > value(best)) best = r; }
+    }
+  }
+  if (ctx.debug) ctx.debug.push(['whole', best && best.nMatch, best && best.rmsPx, best && best.chance]);
+  // random matches within the 3 px tolerance average about 2 px rms
+  // a looser fit (trails, strong distortion) is believed only with many times the chance number of matches and a fifth of
+  // all detections matched; it may be accurate near the centre only (sol.loose)
+  if (!best || !(best.rmsPx <= 1.3 && best.nMatch >= Math.max(24, 5 * best.chance) || best.rmsPx <= 1.8 && best.nMatch >= Math.max(60, 14 * best.chance, 0.2 * det.stars.length))) return null;
+  best.loose = best.rmsPx > 1;
+  best.mirrored = m.par < 0;
+  return best;
+}
+
+/* det: detections of the picture. opts: progress, maxMs, focalPx (only a first guess of the projection), debug */
+async function solveWide(det, W, H, opts) {
+  opts = opts || {};
+  await ensureCat();
+  const tick = opts.progress || (async () => {}), t0 = performance.now(), budget = opts.maxMs || 15000;
+  if (det.stars.length < 20) throw new Error('too few stars for the wide-field index');
+  // the build blocks for a second or two: let the message show first
+  if (!(IX && IX.cat === CAT) && await tick('Preparing the all-sky star index…') === 'cancel') throw new Error('cancelled');
+  const ix = buildIndex();
+  const cx = W / 2, cy = H / 2, diag = Math.hypot(W, H);
+  const all = det.stars.map((s, i) => ({i, x: s.x - cx, y: s.y - cy, X: s.x, Y: s.y}));
+  // pieces of one bloated or trailed star: keep the brightest
+  const merged = [];
+  for (const s of all) { if (merged.every(q => Math.hypot(q.x - s.x, q.y - s.y) > 0.006 * diag)) merged.push(s); if (merged.length >= 250) break; }
+  // regions to take patterns from: the centre (least distortion), then where the sky is
+  const centres = [[cx, cy, 0.22], [cx, cy, 0.36]];
+  for (const w of skyWindows(det.stars, W, H)) if (centres.every(c => Math.hypot(c[0] - w.ox, c[1] - w.oy) > 0.18 * diag) && centres.length < 6) centres.push([w.ox, w.oy, 0.22]);
+  const pools = centres.map(([x, y, r]) => merged.filter(s => Math.hypot(s.X - x, s.Y - y) < r * diag).slice(0, 22)).filter(p => p.length >= 4);
+  const rCheck = 0.34 * diag;
+  let check = merged.filter(s => Math.hypot(s.x, s.y) < rCheck).slice(0, 50);
+  if (check.length < 20) check = merged.slice(0, 50);
+  const ctx = {det, ix, W, H, diag, check, rCheck, debug: opts.debug};
+  // projections tried for the pattern shapes (diagonal field, deg); the stated focal length only comes first
+  const fovs = [30, 65, 90, 105];
+  const fList = fovs.map(v => diag / 2 / Math.tan(v * D2R / 2));
+  if (opts.focalPx && opts.focalPx > fList[fList.length - 1] * 0.8 && fList.every(f => Math.abs(Math.log(f / opts.focalPx)) > 0.12)) fList.unshift(opts.focalPx);
+  const vecs = fList.map(f => { const v = new Float64Array(3 * all.length); for (const s of merged) v.set(rayOf(s.x, s.y, f, 0, 1), 3 * s.i); return v; });
+  const {start, Q, K, xyz} = ix, tol = IX_TOL * 65535, lo = new Int32Array(5), hi = new Int32Array(5), code = new Float64Array(5);
+  const fMin = diag / 2 / Math.tan(65 * D2R), fMax = diag / 2 / Math.tan(5 * D2R);
+  let nQuads = 0, nHits = 0, nConfirm = 0, last = t0;
+  const tried = [];
+  // a loose fit may be a partly wrong one: look on for a few seconds for a tighter one before settling for it
+  const value = s => s.nMatch / (0.2 + s.rmsPx * s.rmsPx);
+  let held = null, heldAt = 0;
+  for (let m = 3; m < 22; m++) {
+    for (let fi = 0; fi < fList.length; fi++) for (const pool of pools) {
+      if (m >= pool.length) continue;
+      const P = vecs[fi], d = pool[m].i;
+      for (let a = 0; a < m; a++) for (let b = a + 1; b < m; b++) for (let c = b + 1; c < m; c++) {
+        const ids = [pool[a].i, pool[b].i, pool[c].i, d];
+        const L = quadCode(P, ids[0], ids[1], ids[2], d);
+        if (L * fList[fi] < 0.04 * diag) continue;
+        nQuads++;
+        const ord = [ids[QO[0]], ids[QO[1]], ids[QO[2]], ids[QO[3]]];
+        for (let i = 0; i < 5; i++) { code[i] = QR[i] * 65535; lo[i] = Math.floor((QR[i] - IX_TOL) / IX_BIN); hi[i] = Math.floor((QR[i] + IX_TOL) / IX_BIN); }
+        for (let i0 = lo[0]; i0 <= hi[0]; i0++) for (let i1 = lo[1]; i1 <= hi[1]; i1++) for (let i2 = lo[2]; i2 <= hi[2]; i2++) for (let i3 = lo[3]; i3 <= hi[3]; i3++) for (let i4 = lo[4]; i4 <= hi[4]; i4++) {
+          const bk = bucketOf(i0, i1, i2, i3, i4);
+          for (let q = start[bk], e = start[bk + 1]; q < e; q++) {
+            const o = 5 * q;
+            if (Math.abs(K[o] - code[0]) > tol || Math.abs(K[o + 1] - code[1]) > tol || Math.abs(K[o + 2] - code[2]) > tol || Math.abs(K[o + 3] - code[3]) > tol || Math.abs(K[o + 4] - code[4]) > tol) continue;
+            const pts = ord.map(i => [det.stars[i].x - cx, det.stars[i].y - cy]);
+            const st = [Q[4 * q], Q[4 * q + 1], Q[4 * q + 2], Q[4 * q + 3]], sky = st.map(s => [xyz[3 * s], xyz[3 * s + 1], xyz[3 * s + 2]]);
+            // handedness of a triangle of the pattern tells a mirrored picture
+            const t = (p, q2, r) => (q2[0] - p[0]) * (r[1] - p[1]) - (q2[1] - p[1]) * (r[0] - p[0]);
+            const u = [0, 1, 2].map(i => sky[1][i] - sky[0][i]), v = [0, 1, 2].map(i => sky[2][i] - sky[0][i]);
+            const tri = (u[1] * v[2] - u[2] * v[1]) * sky[0][0] + (u[2] * v[0] - u[0] * v[2]) * sky[0][1] + (u[0] * v[1] - u[1] * v[0]) * sky[0][2];
+            const par = t(pts[0], pts[1], pts[2]) * tri > 0 ? 1 : -1;
+            const mod = fitQuad(pts, sky, par);
+            if (!mod || mod.f < fMin || mod.f > fMax) continue;
+            nHits++;
+            const chk = checkHit(ctx, mod, ord);
+            if (!chk || chk.k < 5 || chk.logP > -3.5) continue;
+            // the same wrong or failed pointing again
+            const axis = rot(mod.R, [0, 0, 1]);
+            if (tried.some(p => Math.hypot(axis[0] - p[0], axis[1] - p[1], axis[2] - p[2]) < 0.01 && Math.abs(Math.log(mod.f / p[3])) < 0.03 && p[4] >= chk.k)) continue;
+            tried.push([axis[0], axis[1], axis[2], mod.f, chk.k]);
+            nConfirm++;
+            const seed = ord.map((i, j) => [i, st[j]]).concat(chk.pairs);
+            if (performance.now() - last > 150) { if (await tick('Matching star patterns: ' + nQuads + ' tried') === 'cancel') throw new Error('cancelled'); last = performance.now(); }
+            const sol = confirmHit(ctx, mod, seed);
+            if (sol) {
+              sol.ms = performance.now() - t0; sol.stats = {nQuads, nHits, nConfirm, logP: chk.logP};
+              if (!sol.loose) return sol;
+              if (!held) heldAt = performance.now();
+              if (!held || value(sol) > value(held)) held = sol;
+              tried.pop();
+            }
+          }
+        }
+      }
+      const now = performance.now();
+      if (held && (now - heldAt > 7000 || now - t0 > budget)) return held;
+      if (now - t0 > budget) throw new Error('no wide-field match in time (' + nQuads + ' patterns, ' + nConfirm + ' checked)');
+      if (now - last > 80) { last = now; if (await tick('Matching star patterns: ' + nQuads + ' tried') === 'cancel') throw new Error('cancelled'); }
+    }
+  }
+  if (held) return held;
+  throw new Error('no wide-field match (' + nQuads + ' patterns, ' + nHits + ' hits, ' + nConfirm + ' checked)');
 }
 
 /* precession (IAU 1976): J2000 <-> equinox of date; t = years since 2000.0 */
@@ -3336,7 +5075,7 @@ function poleOfDate(t, south) {            // celestial pole of date, in J2000 c
   return south ? [((180 - ze) % 360 + 360) % 360, -(90 - th)] : [((-ze) % 360 + 360) % 360, 90 - th];
 }
 
-(typeof window !== 'undefined' ? window : self).PSolver = {findExif, decodeRaw, superpixel, pixelPitch, decodeBitmap, ljpegDecode, makeQuads, simFromTwo, simFit, lsq, terms, select, median, orient, precessToDate, poleOfDate, readTiff, exifInfo, decodeFile, decodeARW, detectStars, loadCatalogue, ensureCat, setCatLoader, coneStars, solve,
+(typeof window !== 'undefined' ? window : self).PSolver = {findExif, decodeRaw, superpixel, pixelPitch, decodeBitmap, ljpegDecode, makeQuads, simFromTwo, simFit, lsq, terms, select, median, orient, precessToDate, poleOfDate, readTiff, exifInfo, decodeFile, decodeARW, detectStars, loadCatalogue, ensureCat, setCatLoader, coneStars, solve, solveAuto, solveWide, buildIndex, freeIndex, assessSolution,
   tanProj, tanInv, sep, bearing, offsetPoint, get CAT() { return CAT; }, PITCH};
 })();
 
@@ -4461,32 +6200,27 @@ async function runBuffer(buf, name, meta) {
     state.bin = meta && meta.bin ? meta.bin : im.bin || 1;
     state.assumedSensor = !(meta && meta.pixelUm) && !im.pixelUm;
     $('fileinfo').textContent = name + ' · ' + [info.model, info.focal ? Math.round(info.focal) + ' mm' : '', info.exposure ? (info.exposure >= 1 ? info.exposure + ' s' : '1/' + Math.round(1 / info.exposure) + ' s') : '', info.iso ? 'ISO ' + info.iso : ''].filter(Boolean).join(' · ');
-    if (!focal) throw new Error('No focal length in this photo. Type it in the focal length box and press Solve.');
-    const scaleNom = 206.265 * pixelUm / focal;
+    focal = focal || 0;                                   // unknown: the solver searches all usual lengths (slower)
     await tick('Finding stars…');
-    const det = P.detectStars(im.img, im.W, im.H, 500);
+    const deep = P.detectStars(im.img, im.W, im.H, 2000);   // the brightest 500 solve; all of them check the result
+    const det = Object.assign({}, deep, {stars: deep.stars.slice(0, 500)});
     state.det = det;
     await P.ensureCat();                                // fetched catalogue not ready yet: wait for it (or stop with a clear message)
     const hints = meta && meta.hint ? [meta.hint] : [];
     if (!(meta && meta.hint) && state.lastCentre) hints.push({ra: state.lastCentre[0], de: state.lastCentre[1], radius: 10, label: 'near the last solve'});
     if (!(meta && meta.hint) && state.target) hints.push({ra: state.target.ra, de: state.target.de, radius: 20, label: 'near ' + state.target.name});
-    // near the hints: the given focal length, then the two usual mix-ups (35 mm equivalent on a 1.5x crop body, or the reverse);
-    // then the whole sky at the given focal length
-    let sol = null, used = focal;
-    const tries = [focal, focal / 1.5, focal * 1.5];
-    if (hints.length) for (const fc of tries) {
-      try { sol = await P.solve(det, im.W, im.H, 206.265 * pixelUm / fc, {hints, allSky: false, progress: tick}); used = fc; break; }
-      catch (e) { if (state.cancel) throw e; }
+    let sol;
+    try {
+      sol = await P.solveAuto(det, im.W, im.H, pixelUm, focal, {hints, progress: tick, checkStars: deep.stars,
+        altPixelUm: meta ? undefined : im.altPixelUm, maxMs: focal ? 30000 : 120000});
+    } catch (e) {
+      if (state.cancel) throw new Error('Stopped.');
+      throw new Error(e.message.replace(/\.$/, '') + (focal ? '. Focal length used: ' + Math.round(focal) + ' mm (the real focal length, not the 35 mm equivalent).'
+        : '. The photo has no focal length: typing it in the box makes solving much easier.'));
     }
-    if (!sol) {
-      try { sol = await P.solve(det, im.W, im.H, scaleNom, {hints, progress: tick}); }
-      catch (e) {
-        if (state.cancel) throw e;
-        throw new Error(e.message.replace(/\.$/, '') + '. Focal length used: ' + Math.round(focal) + ' mm (the real focal length, not the 35 mm equivalent).');
-      }
-    }
-    if (Math.abs(used - focal) > 1) focalNote = 'The focal length box said ' + Math.round(focal) + ' mm; the photo matches about ' + Math.round(used / sol.kScale) + ' mm.';
-    sol.focalNominal = used; sol.focalNote = focalNote; sol.source = im.source; sol.nStars = det.stars.length; sol.totalMs = performance.now() - t0;
+    const measured = 206.265 * pixelUm / sol.scale;
+    if (focal && Math.abs(measured / focal - 1) > 0.2) focalNote = 'The focal length given was ' + Math.round(focal) + ' mm; the photo matches about ' + Math.round(measured) + ' mm.';
+    sol.focalNominal = focal; sol.measuredFocal = measured; sol.focalNote = focalNote; sol.source = im.source; sol.nStars = det.stars.length; sol.totalMs = performance.now() - t0;
     state.sol = sol; if (!meta) state.lastCentre = [sol.ra, sol.de];
     status('Solved in ' + (sol.totalMs / 1000).toFixed(1) + ' s · ' + sol.nMatch + ' stars matched' + (sol.focalNote ? '. ' + sol.focalNote : ''), 'ok');
     render();
@@ -4548,6 +6282,9 @@ function render() {
   const {list, tInfo} = drawView($('cv'), disp, cssW);
   const T = state.target;
   $('viewTag').textContent = state.name + (sol.source && /preview/.test(sol.source) ? ' · camera preview' : '');
+  const sw = $('solveWarn');
+  sw.hidden = !sol.warn;
+  sw.textContent = sol.warn ? sol.warn.text : '';
   // movement panel
   const mv = $('move');
   if (T && tInfo) {
@@ -4576,7 +6313,7 @@ function render() {
     ['Field', sol.fieldW.toFixed(2) + '° × ' + sol.fieldH.toFixed(2) + '°'],
     ['Scale', (sol.scale / state.bin).toFixed(2) + '″ per sensor pixel'],
     ['Up points to', 'PA ' + sol.rot.toFixed(1) + '° (E of N)' + (sol.mirrored ? ', mirrored' : '')],
-    ['Measured focal', Math.round(sol.focalNominal / sol.kScale) + ' mm (lens says ' + Math.round(sol.focalNominal) + ')'],
+    ['Measured focal', Math.round(sol.measuredFocal) + ' mm (' + (sol.focalNominal ? 'lens says ' + Math.round(sol.focalNominal) : 'none in the photo') + (state.assumedSensor ? ', assuming an APS-C sensor' : '') + ')'],
     ['Stars matched', sol.nMatch + ' · ' + sol.rmsArcsec.toFixed(1) + '″ rms'],
     ['Search', sol.tiles + (sol.tiles === 1 ? ' sky area · ' : ' sky areas · ') + (sol.ms / 1000).toFixed(1) + ' s']];
   const fx = $('facts'); fx.innerHTML = '';
@@ -5032,7 +6769,7 @@ async function stack() {
   const run = st.run = {cancel: false};
   // free the previous result first (~300 MB at full resolution, plus a prepared export file): a second run on the
   // iPhone crashed when both were in memory together
-  st.final = null; st.A = null; st.prev = null; st.exportFile = null; $('eSave').hidden = true; $('eMsg').textContent = '';
+  PS.freeIndex(); st.final = null; st.A = null; st.prev = null; st.exportFile = null; $('eSave').hidden = true; $('eMsg').textContent = '';
   $('stackGo').disabled = true; $('stackStop').hidden = false; $('finishSec').hidden = true; $('exportSec').hidden = true;
   $('liveSec').hidden = false; $('framesBox').open = true; st.rows = []; renderTable();
   for (const [n, fl] of st.oddFocal) addRow(n, null, 'skipped', 'taken at ' + fl + ' mm; most frames are ' + major + ' mm');
@@ -5366,8 +7103,10 @@ async function runPcc() {
   const scaleNom = 206.265 * pitch * F.scale * A.detF / info.focal;
   try {
     const sol = await PS.solve(A.det, A.detW, A.detH, scaleNom, {hints, progress: () => new Promise(r => setTimeout(r, 0))});
-    const fit = PK.pccFit(A.phot, sol, PS.CAT, A.detW, A.detH);
-    if (!fit || !fit.gains) F.pccWhy = fit ? fit.why : 'no stars measured';
+    PS.assessSolution(A.det, A.detW, A.detH, sol);
+    const fit = sol.warn && sol.warn.level === 'partial' ? null : PK.pccFit(A.phot, sol, PS.CAT, A.detW, A.detH);
+    if (sol.warn && sol.warn.level === 'partial') F.pccWhy = 'the plate solution is only partly accurate';
+    else if (!fit || !fit.gains) F.pccWhy = fit ? fit.why : 'no stars measured';
     else if (!(fit.slope > 0.3)) F.pccWhy = 'star colours do not follow the catalogue (' + fit.n + ' stars)';
     else F.pcc = Object.assign(fit, {ok: true});
     F.pccFit = fit;
@@ -5675,12 +7414,11 @@ async function readFile(file, status) {
 }
 async function solveImage(x, hints, status) {
   const {im, info} = x;
-  const focal = info.focal;
-  if (!focal) throw new Error(x.name + ': no focal length in the photo');
+  const focal = info.focal || 0;
   const pixelUm = im.pixelUm || 23500 / im.W;
-  const det = PS.detectStars(im.img, im.W, im.H, 500);
+  const deep = PS.detectStars(im.img, im.W, im.H, 2000), det = Object.assign({}, deep, {stars: deep.stars.slice(0, 500)});
   x.det = det;
-  const sol = await PS.solve(det, im.W, im.H, 206.265 * pixelUm / focal, {hints: hints || [], progress: status || tick});
+  const sol = await PS.solveAuto(det, im.W, im.H, pixelUm, focal, {hints: hints || [], progress: status || tick, checkStars: deep.stars, altPixelUm: im.altPixelUm});
   x.det = det; x.sol = sol;
   return sol;
 }
@@ -5741,7 +7479,7 @@ async function runPolar(files) {
       const x = await readFile(files[i]);
       if (!x.time) throw new Error(files[i].name + ': no time in the photo');
       const sol = await solveImage(x, hints, m => { setStatus('paStatus', 'Photo ' + (i + 1) + ': ' + m); return tick(); });
-      paShots.push({ra: sol.ra, de: sol.de, utc: x.time.utc, name: x.name, zoneGuessed: x.time.zoneGuessed});
+      paShots.push({ra: sol.ra, de: sol.de, utc: x.time.utc, name: x.name, zoneGuessed: x.time.zoneGuessed, doubt: !!(sol.warn && sol.warn.centre)});
       hints = [{ra: sol.ra, de: sol.de, radius: 60, label: 'near the previous photo'}];
     }
     const r = polarFrom3(paShots, loc.lat, loc.lon);
@@ -5751,7 +7489,7 @@ async function runPolar(files) {
     const w = paWords(r.alt, r.az);
     $('paSteps').innerHTML = ''; for (const t of w) { const li = document.createElement('li'); li.textContent = t; $('paSteps').appendChild(li); }
     const good = r.total * R2D * 60 < 5 ? 'Good for unguided imaging at 350 mm (under 5′).' : r.total * R2D * 60 < 15 ? 'Usable for short subs; aim for under 5′ at 350 mm.' : 'Adjust and repeat.';
-    $('paNote').textContent = good + ' RA axis turned ' + r.rot[0].toFixed(0) + '° and ' + r.rot[1].toFixed(0) + '° between photos' + (minRot < 15 ? ' (turn at least 20° for a reliable result)' : '') + '. Location ' + loc.name + '. Time from the photos' + (paShots.some(s => s.zoneGuessed) ? ' (time zone taken from this phone)' : '') + '.';
+    $('paNote').textContent = (paShots.some(s => s.doubt) ? 'Warning: ' + paShots.filter(s => s.doubt).map(s => s.name).join(', ') + ' solved only roughly near the centre; retake before trusting this. ' : '') + good + ' RA axis turned ' + r.rot[0].toFixed(0) + '° and ' + r.rot[1].toFixed(0) + '° between photos' + (minRot < 15 ? ' (turn at least 20° for a reliable result)' : '') + '. Location ' + loc.name + '. Time from the photos' + (paShots.some(s => s.zoneGuessed) ? ' (time zone taken from this phone)' : '') + '.';
     setStatus('paStatus', 'Done. Adjust, then repeat with 3 new photos to check.', 'ok');
   } catch (e) { setStatus('paStatus', e.message, 'bad'); }
 }
@@ -5803,7 +7541,7 @@ async function runTracking(files) {
       ['Longest sub before trailing', isFinite(safe) ? (safe >= 600 ? 'over 10 min' : Math.round(safe) + ' s') + ' (drift ≤ ' + tolPx.toFixed(1) + ' px, half the star size)' : '—'],
       ['Polar alignment, at least', fmtArcmin(Math.abs(comp)) + ' off (the part this pointing can see)'],
       ['Measured over', (span / 60).toFixed(1) + ' min, ' + (pts.length + 1) + ' photos · ' + arcPx.toFixed(2) + '″/px']]);
-    $('trNote').textContent = 'Dec drift only shows the polar-alignment error along one direction, which depends on where the scope points (hour angle ' + (((h * R2D) / 15 + 36) % 24 - 12).toFixed(1) + ' h). For the full correction, use the 3-photo polar alignment above. RA drift over a few minutes is mostly the mount\'s periodic error, not alignment.';
+    $('trNote').textContent = (sol.warn && sol.warn.centre ? 'Warning: the first photo solved only roughly near the centre; drift directions may be off. ' : '') + 'Dec drift only shows the polar-alignment error along one direction, which depends on where the scope points (hour angle ' + (((h * R2D) / 15 + 36) % 24 - 12).toFixed(1) + ' h). For the full correction, use the 3-photo polar alignment above. RA drift over a few minutes is mostly the mount\'s periodic error, not alignment.';
     setStatus('trStatus', 'Done.', 'ok');
     window.PTools.lastSafeExposure = safe;
   } catch (e) { setStatus('trStatus', e.message, 'bad'); }
@@ -6081,7 +7819,6 @@ async function runSky(files) {
   try {
     setStatus('skStatus', 'Reading ' + f.name + '…'); await tick();
     const x = await readFile(f);
-    if (!x.info.focal) throw new Error('No focal length in this photo. Use the phone camera app (1× lens) or the camera.');
     setStatus('skStatus', 'Finding where the photo points…'); await tick();
     let sol;
     try { sol = await solveImage(x, defaultHints(), m => { setStatus('skStatus', m); return tick(); }); }
@@ -6173,7 +7910,7 @@ async function runSky(files) {
       ['Sky texture', texture.toFixed(1) + ' % (clear skies measure under 1.5 %; patchy cloud 4 % and up)'],
       ['Compared with your clearest check', brighter === null ? 'first check with this camera here (saved when the sky is clear)' : Math.abs(brighter) < 0.15 ? 'the same' : (brighter > 0 ? brighter.toFixed(1) + ' mag brighter (haze or cloud lit by the city)' : (-brighter).toFixed(1) + ' mag darker')],
       ['Cloudy cells', nCloud + ' of ' + nJudged + ' (red on the map): ' + cells.filter(c => c.missing).length + ' with missing stars, ' + cells.filter(c => c.bright && !c.missing).length + ' with bright, city-lit haze']]);
-    $('skNote').textContent = (mlim < 6 ? 'This photo only shows stars to about magnitude ' + mlim.toFixed(0) + ', so thin cloud can hide in it; a longer exposure (Night mode on a tripod) gives a better check. ' : '') + 'The bright Milky Way and big nebulae also raise the texture a little. Red cells either show far fewer stars than the clearest parts of the photo, or glow brighter than the smooth sky around them (cloud lit by the city). Trees and buildings also hide stars. Take another photo in a few minutes to see if the cloud is moving.';
+    $('skNote').textContent = (sol.warn ? 'Warning: ' + sol.warn.text + ' Red cells there may be solving errors rather than cloud. ' : '') + (mlim < 6 ? 'This photo only shows stars to about magnitude ' + mlim.toFixed(0) + ', so thin cloud can hide in it; a longer exposure (Night mode on a tripod) gives a better check. ' : '') + 'The bright Milky Way and big nebulae also raise the texture a little. Red cells either show far fewer stars than the clearest parts of the photo, or glow brighter than the smooth sky around them (cloud lit by the city). Trees and buildings also hide stars. Take another photo in a few minutes to see if the cloud is moving.';
     setStatus('skStatus', 'Done.', 'ok');
   } catch (e) { setStatus('skStatus', e.message, 'bad'); }
 }
